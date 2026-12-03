@@ -1,0 +1,290 @@
+"""Low-level, read-only crypto probes for quantum readiness.
+
+Everything here is passive: a single TLS 1.3 ClientHello (no key generation, no full handshake),
+a standard certificate fetch, legacy-protocol handshake attempts, and an SSH KEXINIT read. No
+credentials, no data, no exploitation. Stdlib only.
+"""
+import os
+import socket
+import ssl
+
+# --- TLS 1.3 key-exchange groups ---------------------------------------------------------------
+# ML-KEM hybrids = quantum-resistant key exchange.
+PQC_GROUPS = {
+    0x11EC: "X25519MLKEM768",
+    0x6399: "X25519Kyber768Draft00",
+    0x11EB: "SecP256r1MLKEM768",
+    0x11ED: "SecP384r1MLKEM1024",
+}
+CLASSIC_GROUPS = {
+    0x001D: "X25519", 0x0017: "secp256r1", 0x0018: "secp384r1", 0x0019: "secp521r1",
+    0x0100: "ffdhe2048", 0x0101: "ffdhe3072",
+}
+
+# --- SSH key-exchange: substrings that mark a post-quantum method ------------------------------
+SSH_PQC_MARKERS = ("mlkem", "kyber", "sntrup", "ntru")
+
+# Certificate signature-algorithm OIDs → friendly name (all classical; PQC certs are not yet in use).
+SIG_OIDS = {
+    "1.2.840.113549.1.1.11": "RSA-SHA256", "1.2.840.113549.1.1.12": "RSA-SHA384",
+    "1.2.840.113549.1.1.13": "RSA-SHA512", "1.2.840.113549.1.1.10": "RSA-PSS",
+    "1.2.840.10045.4.3.2": "ECDSA-SHA256", "1.2.840.10045.4.3.3": "ECDSA-SHA384",
+    "1.2.840.10045.4.3.4": "ECDSA-SHA512", "1.3.101.112": "Ed25519", "1.3.101.113": "Ed448",
+}
+
+
+def _u16(n):
+    return bytes([(n >> 8) & 0xFF, n & 0xFF])
+
+
+def resolve_public(host):
+    """Resolve host; raise if it only maps to private/loopback addresses (basic SSRF guard)."""
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except socket.gaierror as exc:
+        raise LookupError(f"cannot resolve {host}: {exc}") from exc
+    addrs = {info[4][0] for info in infos}
+    import ipaddress
+    public = [a for a in addrs if not _is_private(ipaddress.ip_address(a))]
+    if not public:
+        raise PermissionError(f"{host} resolves only to non-public addresses ({', '.join(sorted(addrs))})")
+    return public
+
+
+def _is_private(ip):
+    return (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast
+            or ip.is_reserved or ip.is_unspecified)
+
+
+def _connect(host, port, timeout):
+    resolve_public(host)
+    return socket.create_connection((host, port), timeout=timeout)
+
+
+# --- TLS 1.3 preferred-group probe -------------------------------------------------------------
+def _client_hello(host):
+    """A TLS 1.3 ClientHello with an EMPTY key_share, so the server answers with a
+    HelloRetryRequest naming its single most-preferred group — no key generation needed."""
+    groups = [0x11EC, 0x6399, 0x11EB, 0x11ED, 0x001D, 0x0017, 0x0018]
+    exts = b"\x00\x2b" + _u16(3) + b"\x02\x03\x04"                      # supported_versions: TLS 1.3
+    gl = b"".join(_u16(g) for g in groups)
+    exts += b"\x00\x0a" + _u16(len(gl) + 2) + _u16(len(gl)) + gl         # supported_groups
+    sa = b"\x04\x03\x05\x03\x06\x03\x08\x04\x08\x05\x08\x06\x04\x01\x05\x01\x06\x01"
+    exts += b"\x00\x0d" + _u16(len(sa) + 2) + _u16(len(sa)) + sa         # signature_algorithms
+    exts += b"\x00\x33" + _u16(2) + _u16(0)                             # key_share: empty → force HRR
+    h = host.encode("idna") if host else b""
+    sni = _u16(len(h) + 3) + b"\x00" + _u16(len(h)) + h
+    exts += b"\x00\x00" + _u16(len(sni)) + sni                         # server_name
+    body = (b"\x03\x03" + os.urandom(32) + b"\x20" + os.urandom(32) + _u16(6)
+            + b"\x13\x01\x13\x02\x13\x03" + b"\x01\x00" + _u16(len(exts)) + exts)
+    hs = b"\x01" + bytes([(len(body) >> 16) & 0xFF, (len(body) >> 8) & 0xFF, len(body) & 0xFF]) + body
+    return b"\x16\x03\x01" + _u16(len(hs)) + hs
+
+
+def _selected_group(server_hello_body):
+    try:
+        p = 4 + 2 + 32
+        p += 1 + server_hello_body[p]
+        p += 2 + 1
+        ext_len = (server_hello_body[p] << 8) | server_hello_body[p + 1]
+        p += 2
+        end = min(len(server_hello_body), p + ext_len)
+        while p + 4 <= end:
+            et = (server_hello_body[p] << 8) | server_hello_body[p + 1]
+            el = (server_hello_body[p + 2] << 8) | server_hello_body[p + 3]
+            p += 4
+            if et == 0x33 and el >= 2:
+                return (server_hello_body[p] << 8) | server_hello_body[p + 1]
+            p += el
+    except (IndexError, ValueError):
+        return None
+    return None
+
+
+def tls_key_exchange(host, port=443, timeout=10):
+    """Return (status, name) where status is 'pqc' | 'classical' | 'unknown'."""
+    try:
+        sock = _connect(host, port, timeout)
+    except (OSError, LookupError, PermissionError, ValueError) as exc:
+        return "unknown", str(exc)
+    try:
+        sock.sendall(_client_hello(host))
+        header = b""
+        while len(header) < 5:
+            chunk = sock.recv(5 - len(header))
+            if not chunk:
+                break
+            header += chunk
+        if len(header) < 5 or header[0] == 0x15:
+            return "unknown", "no TLS 1.3 HelloRetryRequest (server did not offer TLS 1.3 as asked)"
+        length = (header[3] << 8) | header[4]
+        body = b""
+        while len(body) < length:
+            chunk = sock.recv(length - len(body))
+            if not chunk:
+                break
+            body += chunk
+    except OSError as exc:
+        return "unknown", str(exc)
+    finally:
+        sock.close()
+    group = _selected_group(body) if body[:1] == b"\x02" else None
+    if group in PQC_GROUPS:
+        return "pqc", PQC_GROUPS[group]
+    if group in CLASSIC_GROUPS:
+        return "classical", CLASSIC_GROUPS[group]
+    return "unknown", "could not read a TLS 1.3 group from the reply"
+
+
+# --- Legacy TLS ---------------------------------------------------------------------------------
+def tls_legacy_accepts(host, port=443, timeout=8):
+    """Return the list of deprecated protocols the server still completes a handshake with."""
+    accepted = []
+    for name, ver in (("TLS 1.0", ssl.TLSVersion.TLSv1), ("TLS 1.1", ssl.TLSVersion.TLSv1_1)):
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        try:
+            ctx.minimum_version = ver
+            ctx.maximum_version = ver
+        except ValueError:
+            continue  # this Python/OpenSSL refuses to even offer it — effectively unsupported
+        try:
+            with _connect(host, port, timeout) as raw:
+                with ctx.wrap_socket(raw, server_hostname=host):
+                    accepted.append(name)
+        except (OSError, ssl.SSLError, LookupError, PermissionError, ValueError):
+            pass
+    return accepted
+
+
+# --- Certificate ------------------------------------------------------------------------------
+def _der_sig_alg(der):
+    """Pull the signatureAlgorithm OID from a DER certificate: SEQ{ tbs SEQ, sigAlg SEQ{OID}, ... }."""
+    def read_len(buf, i):
+        n = buf[i]; i += 1
+        if n < 0x80:
+            return n, i
+        count = n & 0x7F
+        val = 0
+        for _ in range(count):
+            val = (val << 8) | buf[i]; i += 1
+        return val, i
+
+    try:
+        i = 0
+        assert der[i] == 0x30; i += 1                     # outer SEQUENCE
+        _, i = read_len(der, i)
+        assert der[i] == 0x30                             # tbsCertificate SEQUENCE
+        i += 1
+        tbs_len, i = read_len(der, i)
+        i += tbs_len                                      # skip tbsCertificate
+        assert der[i] == 0x30; i += 1                     # signatureAlgorithm SEQUENCE
+        _, i = read_len(der, i)
+        assert der[i] == 0x06; i += 1                     # OID
+        oid_len, i = read_len(der, i)
+        oid_bytes = der[i:i + oid_len]
+        return _decode_oid(oid_bytes)
+    except (AssertionError, IndexError):
+        return None
+
+
+def _decode_oid(b):
+    if not b:
+        return None
+    first = b[0]
+    parts = [str(first // 40), str(first % 40)]
+    val = 0
+    for byte in b[1:]:
+        val = (val << 7) | (byte & 0x7F)
+        if not byte & 0x80:
+            parts.append(str(val)); val = 0
+    return ".".join(parts)
+
+
+def tls_certificate(host, port=443, timeout=8):
+    """Return dict: {ok, issuer, not_after, sig_alg, error}. sig_alg is the cert's signature algorithm."""
+    out = {"ok": False, "issuer": None, "not_after": None, "sig_alg": None, "error": None}
+    ctx = ssl.create_default_context()
+    try:
+        with _connect(host, port, timeout) as raw:
+            with ctx.wrap_socket(raw, server_hostname=host) as tls:
+                cert = tls.getpeercert()
+                der = tls.getpeercert(binary_form=True)
+        out["ok"] = True
+        out["issuer"] = dict(x[0] for x in cert.get("issuer", ())).get("organizationName", "unknown")
+        out["not_after"] = cert.get("notAfter")
+        oid = _der_sig_alg(der) if der else None
+        out["sig_alg"] = SIG_OIDS.get(oid, oid or "unknown")
+    except ssl.SSLCertVerificationError as exc:
+        out["error"] = exc.verify_message or str(exc)
+    except (ssl.SSLError, OSError, LookupError, PermissionError, ValueError) as exc:
+        out["error"] = str(exc)
+    return out
+
+
+# --- SSH key exchange --------------------------------------------------------------------------
+def ssh_key_exchange(host, port=22, timeout=8):
+    """Read the server's SSH KEXINIT and return (status, algos) where status is
+    'pqc' | 'classical' | 'absent' | 'unknown'. 'pqc' if any offered KEX is post-quantum."""
+    try:
+        sock = _connect(host, port, timeout)
+    except (OSError, LookupError, PermissionError, ValueError) as exc:
+        # Connection refused / filtered → SSH simply isn't exposed here.
+        return "absent", str(exc)
+    try:
+        sock.settimeout(timeout)
+        banner = b""
+        while b"\n" not in banner and len(banner) < 512:
+            chunk = sock.recv(256)
+            if not chunk:
+                break
+            banner += chunk
+        if not banner.startswith(b"SSH-"):
+            return "unknown", "no SSH banner"
+        sock.sendall(b"SSH-2.0-QuantumReadiness_probe\r\n")
+        data = _read_ssh_packet(sock)
+        algos = _parse_kexinit(data)
+        if not algos:
+            return "unknown", "could not parse KEXINIT"
+        pqc = [a for a in algos if any(m in a.lower() for m in SSH_PQC_MARKERS)]
+        return ("pqc" if pqc else "classical"), algos
+    except OSError as exc:
+        return "unknown", str(exc)
+    finally:
+        sock.close()
+
+
+def _read_ssh_packet(sock):
+    hdr = b""
+    while len(hdr) < 4:
+        chunk = sock.recv(4 - len(hdr))
+        if not chunk:
+            break
+        hdr += chunk
+    if len(hdr) < 4:
+        return b""
+    plen = int.from_bytes(hdr, "big")
+    body = b""
+    while len(body) < plen and len(body) < 65535:
+        chunk = sock.recv(min(4096, plen - len(body)))
+        if not chunk:
+            break
+        body += chunk
+    return body
+
+
+def _parse_kexinit(body):
+    # body = padding_length(1) + payload; payload[0] = 20 (SSH_MSG_KEXINIT), +16 cookie, then name-lists
+    try:
+        pad = body[0]
+        payload = body[1:len(body) - pad] if pad else body[1:]
+        if not payload or payload[0] != 20:
+            return []
+        p = 1 + 16                                        # msg type + cookie
+        length = int.from_bytes(payload[p:p + 4], "big")  # first name-list = kex_algorithms
+        p += 4
+        names = payload[p:p + length].decode("ascii", "replace")
+        return [n for n in names.split(",") if n]
+    except (IndexError, ValueError):
+        return []
