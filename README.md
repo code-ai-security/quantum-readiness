@@ -23,7 +23,24 @@ stream into the dashboard as workers finish.
 | **TLS 1.3** | Preferred key-exchange group — ML-KEM hybrid (quantum-resistant) vs classical. A TLS 1.3 ClientHello with an empty `key_share` forces a HelloRetryRequest that names the server's most-preferred group, with no key generation. | 50 |
 | **TLS** | Legacy protocol acceptance (TLS 1.0 / 1.1). | 15 |
 | **Certificate** | Hygiene (valid chain, expiry, issuer) and signature algorithm. Public CAs do not yet issue PQC signatures, so a classical signature is expected and not penalised. | 15 |
-| **SSH (:22)** | Offered key-exchange algorithms — post-quantum (`mlkem*`, `*kyber*`, `sntrup761*`) vs classical. SSH that isn't exposed is neutral (reweighted out). | 20 |
+| **SSH / SFTP** | Offered key-exchange algorithms — post-quantum (`mlkem*`, `*kyber*`, `sntrup761*`) vs classical. SFTP rides on SSH, so this grades it too. Default port 22; use `sftp://host:2222` for others. | 20 |
+| **SMTP / MX** | Mail-transport readiness: STARTTLS, then the TLS 1.3 key exchange the server prefers. `mx:example.com` resolves the domain's mail exchangers (port 25); `smtp://host:587` probes a submission endpoint directly. | 100 (own grade) |
+
+## Input formats
+
+Each pasted line is one endpoint. The scheme (or port) picks the protocol:
+
+| You paste | Probed as |
+|---|---|
+| `example.com` or `https://example.com` | TLS on 443 (+ opportunistic SSH:22) |
+| `portal.example.com:8443` | TLS on 8443 |
+| `sftp://files.example.com:2222` or `host:22` | SSH / SFTP |
+| `smtp://mail.example.com:587` or `host:587` | SMTP STARTTLS |
+| `mx:example.com` | the domain's MX hosts, each over SMTP |
+
+SSH/SFTP and SMTP endpoints are graded on their own key exchange alone. Mail (port 25) and some
+providers' SMTP are commonly blocked by outbound-port filtering on the network running the app —
+those come back as "not assessed" rather than a grade.
 
 The grade is computed only over the services actually present on the host. **TLS key exchange is
 weighted most heavily** because it is the direct "harvest now, decrypt later" exposure.

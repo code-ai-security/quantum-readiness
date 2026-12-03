@@ -31,8 +31,13 @@ def _finding(service, status, title, detail="", fix=""):
     return {"service": service, "status": status, "title": title, "detail": detail, "fix": fix}
 
 
-def assess_host(host, port=443):
-    """Probe one host and return a result dict with findings, score and grade."""
+def assess_host(host, port=443, kind="tls"):
+    """Probe one endpoint and return a result dict with findings, score and grade.
+    kind 'ssh' assesses SSH/SFTP on the given port; 'tls' assesses the TLS stack (+ opportunistic SSH:22)."""
+    if kind == "ssh":
+        return _assess_ssh(host, port)
+    if kind == "smtp":
+        return _assess_smtp(host, port)
     findings = []
     earned, applicable = 0, 0
 
@@ -103,13 +108,53 @@ def assess_host(host, port=443):
 
     score = round(earned / applicable * 100) if applicable else None
     status = "done" if applicable else "unreachable"
+    return _result(host, port, "tls", status, score, findings)
+
+
+def _result(host, port, kind, status, score, findings):
     return {
-        "host": host, "port": port, "domain": registrable_domain(host),
+        "host": host, "port": port, "kind": kind, "domain": registrable_domain(host),
         "assessed": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         "status": status, "score": score, "grade": grade_for(score),
         "findings": findings,
         "summary": {s: sum(1 for f in findings if f["status"] == s) for s in ("ready", "action", "unknown", "info")},
     }
+
+
+def _assess_ssh(host, port):
+    """SFTP runs over SSH, so this grades SFTP too: the SSH key exchange is what matters."""
+    sstatus, salgos = probe.ssh_key_exchange(host, port)
+    if sstatus == "pqc":
+        preferred = salgos[0] if salgos else ""
+        pqc = ", ".join(a for a in salgos if any(m in a.lower() for m in probe.SSH_PQC_MARKERS))
+        f = _finding("ssh", "ready", "Post-quantum SSH / SFTP key exchange",
+                     f"Server offers {pqc}." + (f" Most-preferred: {preferred}." if preferred else ""))
+        return _result(host, port, "ssh", "done", 100, [f])
+    if sstatus == "classical":
+        f = _finding("ssh", "action", "Classical SSH / SFTP key exchange only",
+                     "SFTP runs over SSH; its session keys are exposed to 'harvest now, decrypt later'.",
+                     "Upgrade to OpenSSH 9.x+ and enable a PQC KexAlgorithm such as "
+                     "mlkem768x25519-sha256 or sntrup761x25519-sha512@openssh.com.")
+        return _result(host, port, "ssh", "done", 0, [f])
+    detail = salgos if isinstance(salgos, str) else ""
+    note = "No SSH / SFTP service reachable" if sstatus == "absent" else "SSH present but not assessed"
+    return _result(host, port, "ssh", "unreachable", None, [_finding("ssh", "unknown", note, detail)])
+
+
+def _assess_smtp(host, port):
+    """Mail transport (SMTP) readiness: STARTTLS, then the TLS 1.3 key exchange the server prefers."""
+    kstatus, kname = probe.tls_key_exchange(host, port, starttls="smtp")
+    if kstatus == "pqc":
+        f = _finding("smtp", "ready", f"Post-quantum SMTP key exchange ({kname})",
+                     "The mail server negotiates an ML-KEM hybrid over STARTTLS.")
+        return _result(host, port, "smtp", "done", 100, [f])
+    if kstatus == "classical":
+        f = _finding("smtp", "action", f"Classical SMTP key exchange only ({kname})",
+                     "Mail in transit is exposed to 'harvest now, decrypt later'.",
+                     "Enable TLS 1.3 hybrid ML-KEM on the mail server / mail gateway once supported.")
+        return _result(host, port, "smtp", "done", 0, [f])
+    return _result(host, port, "smtp", "unreachable", None,
+                   [_finding("smtp", "unknown", "SMTP STARTTLS not assessed", kname)])
 
 
 def rollup(results):

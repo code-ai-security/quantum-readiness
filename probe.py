@@ -7,6 +7,7 @@ credentials, no data, no exploitation. Stdlib only.
 import os
 import socket
 import ssl
+import urllib.parse
 
 # --- TLS 1.3 key-exchange groups ---------------------------------------------------------------
 # ML-KEM hybrids = quantum-resistant key exchange.
@@ -35,6 +36,30 @@ SIG_OIDS = {
 
 def _u16(n):
     return bytes([(n >> 8) & 0xFF, n & 0xFF])
+
+
+def mx_hosts(domain, timeout=10):
+    """Resolve a domain's mail exchangers via DNS-over-HTTPS (Google, then Cloudflare)."""
+    import json
+    import urllib.request
+    for base in ("https://dns.google/resolve", "https://cloudflare-dns.com/dns-query"):
+        try:
+            url = f"{base}?name={urllib.parse.quote(domain)}&type=MX"
+            req = urllib.request.Request(url, headers={"accept": "application/dns-json"})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.load(resp)
+            answers = [a["data"] for a in data.get("Answer", []) if a.get("type") == 15]
+            hosts = []
+            for a in answers:                                  # "10 mail.example.com."
+                parts = a.split()
+                name = parts[-1].rstrip(".").lower()
+                pref = int(parts[0]) if parts[0].isdigit() else 999
+                if name:
+                    hosts.append((pref, name))
+            return [name for _, name in sorted(hosts)]
+        except Exception:  # noqa: BLE001 — try the next resolver
+            continue
+    return []
 
 
 def resolve_public(host):
@@ -101,13 +126,45 @@ def _selected_group(server_hello_body):
     return None
 
 
-def tls_key_exchange(host, port=443, timeout=10):
-    """Return (status, name) where status is 'pqc' | 'classical' | 'unknown'."""
+def _starttls_smtp(sock, host, timeout):
+    """Drive an SMTP session up to STARTTLS so the TLS ClientHello can follow. Raises on refusal."""
+    sock.settimeout(timeout)
+
+    def expect(code):
+        # SMTP replies are multiline: "NNN-text" continues, "NNN text" (space) ends.
+        buf = b""
+        while True:
+            chunk = sock.recv(512)
+            if not chunk:
+                break
+            buf += chunk
+            if buf.endswith(b"\r\n"):
+                last = [l for l in buf.split(b"\r\n") if l][-1]
+                if len(last) >= 4 and last[:3].isdigit() and last[3:4] == b" ":
+                    break
+        if not buf.lstrip().startswith(code):
+            raise OSError(f"SMTP expected {code!r}, got {buf[:80]!r}")
+        return buf
+
+    expect(b"220")                                             # server greeting
+    sock.sendall(b"EHLO quantum-readiness.local\r\n")
+    ehlo = expect(b"250")
+    if b"STARTTLS" not in ehlo.upper():
+        raise OSError("server does not advertise STARTTLS")
+    sock.sendall(b"STARTTLS\r\n")
+    expect(b"220")                                             # ready to start TLS
+
+
+def tls_key_exchange(host, port=443, timeout=10, starttls=None):
+    """Return (status, name) where status is 'pqc' | 'classical' | 'unknown'.
+    starttls='smtp' first upgrades a plaintext SMTP connection before the TLS ClientHello."""
     try:
         sock = _connect(host, port, timeout)
     except (OSError, LookupError, PermissionError, ValueError) as exc:
         return "unknown", str(exc)
     try:
+        if starttls == "smtp":
+            _starttls_smtp(sock, host, timeout)
         sock.sendall(_client_hello(host))
         header = b""
         while len(header) < 5:

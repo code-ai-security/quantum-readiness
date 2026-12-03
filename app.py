@@ -14,6 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import assess
+import probe
 
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
@@ -35,57 +36,91 @@ def connect():
 def init_db():
     with connect() as c:
         c.execute("""CREATE TABLE IF NOT EXISTS results (
-            host TEXT PRIMARY KEY, domain TEXT, port INTEGER, assessed TEXT,
+            id TEXT PRIMARY KEY, host TEXT, domain TEXT, port INTEGER, kind TEXT, assessed TEXT,
             status TEXT, score INTEGER, grade TEXT, result TEXT)""")
 
 
+SCHEMES = {"mx": "mx", "smtp": "smtp", "smtps": "smtp", "ssh": "ssh", "sftp": "ssh",
+           "https": "tls", "http": "tls", "tls": "tls"}
+DEFAULT_PORT = {"tls": 443, "ssh": 22, "smtp": 587, "mx": 0}
+
+
 def parse_hosts(blob):
-    """Accept a pasted blob: hostnames one per line/comma/space, optional :port, scheme/path stripped."""
-    tokens = re.split(r"[\s,;]+", blob or "")
-    seen, hosts = set(), []
-    for tok in tokens:
-        tok = tok.strip().lower()
-        if not tok or tok.startswith("#"):
+    """Parse a pasted blob into (host, port, kind) endpoints.
+
+    Kind comes from a scheme (sftp://, ssh://, smtp://, mx:) or is inferred from the port
+    (22→ssh, 25/465/587→smtp), else TLS. 'mx:example.com' expands to the domain's mail servers.
+    """
+    seen, out = set(), []
+    for raw in re.split(r"[\s,;]+", blob or ""):
+        raw = raw.strip().lower()
+        if not raw or raw.startswith("#"):
             continue
-        tok = re.sub(r"^[a-z]+://", "", tok)          # strip scheme
-        tok = tok.split("/")[0]                        # strip path
-        port = 443
-        if ":" in tok:
-            tok, _, p = tok.partition(":")
-            port = int(p) if p.isdigit() else 443
-        if HOST_RE.match(tok) and (tok, port) not in seen:
-            seen.add((tok, port))
-            hosts.append((tok, port))
-    return hosts
+        kind, rest = None, raw
+        m = re.match(r"^([a-z][a-z0-9+.\-]*)://(.+)$", raw)          # scheme://rest
+        m2 = re.match(r"^(mx|smtp|ssh|sftp):([^/:][^/]*)$", raw)      # scheme:rest (e.g. mx:example.com)
+        if m and m.group(1) in SCHEMES:
+            kind, rest = SCHEMES[m.group(1)], m.group(2)
+        elif m2 and not m2.group(2).split(":")[0].isdigit():
+            kind, rest = SCHEMES[m2.group(1)], m2.group(2)
+        rest = rest.split("/")[0]
+        port = None
+        if ":" in rest:
+            rest, _, p = rest.partition(":")
+            port = int(p) if p.isdigit() else None
+        if kind is None:
+            kind = "ssh" if port == 22 else "smtp" if port in (25, 465, 587) else "tls"
+        port = port or DEFAULT_PORT[kind]
+        if not HOST_RE.match(rest):
+            continue
+        key = (rest, 0 if kind == "mx" else port, kind)
+        if key not in seen:
+            seen.add(key)
+            out.append((rest, port, kind))
+    return out
+
+
+def _add_jobs(jobs):
+    with LOCK:
+        STATE["total"] += len(jobs)
+        STATE["queued"] += len(jobs)
+    for job in jobs:
+        JOBS.put(job)
 
 
 def enqueue(hosts):
-    with LOCK:
-        STATE["total"] += len(hosts)
-        STATE["queued"] += len(hosts)
-    for host, port in hosts:
-        JOBS.put((host, port))
+    _add_jobs([(h, p, k, None) for h, p, k in hosts])
+
+
+def _store(result, port, kind):
+    rid = f"{result['host']}:{port}:{kind}"
+    with connect() as c:
+        c.execute("REPLACE INTO results VALUES (?,?,?,?,?,?,?,?,?,?)",
+                  (rid, result["host"], result["domain"], port, kind, result.get("assessed", ""),
+                   result["status"], result["score"], result["grade"], json.dumps(result)))
 
 
 def worker():
     while True:
-        host, port = JOBS.get()
+        host, port, kind, origin = JOBS.get()
         with LOCK:
             STATE["queued"] -= 1
             STATE["running"] += 1
         try:
-            result = assess.assess_host(host, port)
-            with connect() as c:
-                c.execute("REPLACE INTO results VALUES (?,?,?,?,?,?,?,?)",
-                          (result["host"], result["domain"], port, result["assessed"],
-                           result["status"], result["score"], result["grade"], json.dumps(result)))
-        except Exception as exc:  # noqa: BLE001 — never let one host kill the worker
-            with connect() as c:
-                err = {"host": host, "port": port, "domain": assess.registrable_domain(host),
-                       "status": "error", "score": None, "grade": None, "findings": [],
-                       "summary": {}, "error": str(exc)}
-                c.execute("REPLACE INTO results VALUES (?,?,?,?,?,?,?,?)",
-                          (host, err["domain"], port, "", "error", None, None, json.dumps(err)))
+            if kind == "mx":
+                # fan out to each mail exchanger, grouped under the domain the user pasted
+                children = [(mx, 25, "smtp", host) for mx in probe.mx_hosts(host)]
+                if children:
+                    _add_jobs(children)
+            else:
+                result = assess.assess_host(host, port, kind)
+                if origin:
+                    result["domain"] = origin
+                _store(result, port, kind)
+        except Exception as exc:  # noqa: BLE001 — never let one job kill the worker
+            err = {"host": host, "port": port, "kind": kind, "domain": origin or assess.registrable_domain(host),
+                   "status": "error", "score": None, "grade": None, "findings": [], "summary": {}, "error": str(exc)}
+            _store(err, port, kind)
         finally:
             with LOCK:
                 STATE["running"] -= 1
@@ -113,10 +148,10 @@ def domain_detail(domain):
 
 
 def csv_export():
-    rows = ["host,domain,port,grade,score,status,action_items,ready_items"]
+    rows = ["host,domain,port,kind,grade,score,status,action_items,ready_items"]
     for r in all_results():
         s = r.get("summary", {})
-        rows.append(f'{r["host"]},{r["domain"]},{r.get("port",443)},{r.get("grade") or ""},'
+        rows.append(f'{r["host"]},{r["domain"]},{r.get("port",443)},{r.get("kind","tls")},{r.get("grade") or ""},'
                     f'{r.get("score") if r.get("score") is not None else ""},{r.get("status","")},'
                     f'{s.get("action",0)},{s.get("ready",0)}')
     return "\n".join(rows) + "\n"
@@ -155,7 +190,8 @@ class Handler(BaseHTTPRequestHandler):
             if not hosts:
                 return self.send_json({"error": "No valid hostnames found."}, 400)
             enqueue(hosts)
-            return self.send_json({"accepted": len(hosts), "hosts": [h for h, _ in hosts]})
+            labels = [f"{k}:{h}" if k == "mx" else (f"{h}:{p}" if p not in (443,) else h) for h, p, k in hosts]
+            return self.send_json({"accepted": len(hosts), "hosts": labels})
         if self.path == "/api/clear":
             with connect() as c:
                 c.execute("DELETE FROM results")

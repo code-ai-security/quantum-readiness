@@ -28,7 +28,8 @@ function gradeBadge(grade, big) {
   return h("span", { class: `grade ${grade || "none"}${big ? " big" : ""}` }, grade || "—");
 }
 
-const SVC = { tls: "TLS", ssh: "SSH", cert: "Certificate" };
+const SVC = { tls: "TLS", ssh: "SSH", cert: "Certificate", smtp: "SMTP" };
+const DEFAULT_PORT = { tls: 443, ssh: 22, smtp: 587 };
 const STATUS_ORDER = { action: 0, unknown: 1, ready: 2, info: 3 };
 
 function finding(f) {
@@ -135,7 +136,9 @@ function renderDomain(data) {
     blocks.push(h("div", { class: "hostcard" },
       h("div", { class: "head" },
         gradeBadge(host.grade),
-        h("div", { class: "host grow" }, host.host + (host.port && host.port !== 443 ? `:${host.port}` : "")),
+        h("div", { class: "host grow" },
+          host.kind && host.kind !== "tls" ? h("span", { class: "kindtag" }, (host.kind === "ssh" ? "SSH/SFTP" : host.kind.toUpperCase())) : null,
+          host.host + (host.port && host.port !== (DEFAULT_PORT[host.kind] || 443) ? `:${host.port}` : "")),
         h("span", { class: "muted small" }, host.status === "unreachable" ? "unreachable" : host.status === "error" ? "error" : `${host.score}/100`)),
       host.error ? h("div", { class: "error-text small" }, host.error) : null,
       findings.length ? findings.map(finding) : h("div", { class: "muted small" }, "No services responded.")));
