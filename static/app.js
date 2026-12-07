@@ -98,7 +98,7 @@ function renderHome(data) {
     blocks.push(h("section", { class: "card" },
       h("div", { class: "row", style: "justify-content:space-between;margin-top:0" },
         h("h2", { style: "margin:0" }, "Domains — lowest readiness first"),
-        h("a", { class: "small", href: "/api/export.csv" }, "Export CSV")),
+        h("span", {}, h("a", { class: "small", href: "#/all" }, "All services table"), h("span", { class: "muted small" }, " · "), h("a", { class: "small", href: "/api/export.csv" }, "Export CSV"))),
       h("div", { class: "table-wrap" },
         h("table", {},
           h("thead", {}, h("tr", {},
@@ -202,6 +202,35 @@ function issuesCell(host) {
     h("span", {}, f.title, f.fix ? h("span", { class: "muted" }, " — " + f.fix) : null))));
 }
 
+// ---- All services: one flat review table across every domain --------------------------------
+function renderAll(hosts) {
+  const blocks = [h("a", { class: "back", href: "#/" }, "← Dashboard")];
+  const sorted = [...hosts].sort((a, b) => (a.score == null) - (b.score == null) || (a.score ?? 0) - (b.score ?? 0));
+  const rows = sorted.map((host) => {
+    const port = host.port && host.port !== (DEFAULT_PORT[host.kind] || 443) ? `:${host.port}` : "";
+    return h("tr", {},
+      h("td", { class: "name" }, h("a", { href: `#/d/${encodeURIComponent(host.domain)}` }, host.domain)),
+      h("td", {}, host.service),
+      h("td", { class: "mono" }, host.host + port),
+      h("td", {}, gradeBadge(host.grade)),
+      h("td", {}, host.tier && host.tier !== "unknown" ? h("span", { class: `tierbadge ${host.tier}` }, TIER_LABEL[host.tier]) : h("span", { class: "muted" }, "—")),
+      h("td", { class: "mono small" }, kexName(host)),
+      h("td", {}, issuesCell(host)));
+  });
+  blocks.push(h("section", { class: "card" },
+    h("div", { class: "row", style: "justify-content:space-between;margin-top:0" },
+      h("h2", { style: "margin:0" }, `All services · ${hosts.length}`),
+      h("a", { class: "small", href: "/api/export.csv" }, "Export CSV")),
+    hosts.length
+      ? h("div", { class: "table-wrap" }, h("table", { class: "report" },
+          h("thead", {}, h("tr", {},
+            h("th", {}, "Domain"), h("th", {}, "Service"), h("th", {}, "Endpoint"), h("th", {}, "Grade"),
+            h("th", {}, "Readiness"), h("th", {}, "Key exchange"), h("th", {}, "Issues / fix"))),
+          h("tbody", {}, rows)))
+      : h("div", { class: "empty" }, "Nothing assessed yet.")));
+  return blocks;
+}
+
 // ---- Router + poll --------------------------------------------------------------------------
 function route() {
   const m = location.hash.match(/^#\/d\/(.+)$/);
@@ -217,7 +246,13 @@ async function rerender(force) {
   try {
     const domain = route();
     const typing = document.activeElement && document.activeElement.tagName === "TEXTAREA";
-    if (domain) {
+    if (location.hash === "#/all") {
+      const data = await api("/api/all");
+      const pf = await api("/api/portfolio");
+      active = pf.status.queued + pf.status.running > 0;
+      const sig = JSON.stringify(["all", pf.status, data.hosts.map((x) => [x.host, x.port, x.grade, x.tier])]);
+      if (force || sig !== state.signature) { view.replaceChildren(...renderAll(data.hosts)); state.signature = sig; }
+    } else if (domain) {
       const data = await api(`/api/domain?d=${encodeURIComponent(domain)}`);
       const sig = JSON.stringify(["d", domain, data.hosts.map((x) => [x.host, x.grade, x.status])]);
       if (force || sig !== state.signature) { view.replaceChildren(...renderDomain(data)); state.signature = sig; }
