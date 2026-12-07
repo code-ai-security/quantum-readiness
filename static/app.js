@@ -157,27 +157,49 @@ function renderDomain(data) {
         + (r.score === null ? "" : ` · average readiness ${r.score}/100`)
         + ` · ${r.action_items} action item${r.action_items === 1 ? "" : "s"}`))));
 
-  // group service endpoints by category (Web/TLS, SSH/SFTP, Mail servers)
+  // one review table, grouped by service category, worst-first within each group
   const groups = {};
   for (const host of data.hosts) (groups[host.category || "Other"] = groups[host.category || "Other"] || []).push(host);
+  const rows = [];
   for (const [category, hosts] of Object.entries(groups).sort()) {
-    blocks.push(h("h2", { class: "cat" }, category, h("span", { class: "muted small" }, ` · ${hosts.length}`)));
+    rows.push(h("tr", { class: "subhead" }, h("td", { colspan: 6 }, `${category} · ${hosts.length}`)));
+    hosts.sort((a, b) => (a.score == null) - (b.score == null) || (a.score ?? 0) - (b.score ?? 0));
     for (const host of hosts) {
-      const findings = [...(host.findings || [])].sort((a, b) => STATUS_ORDER[a.status] - STATUS_ORDER[b.status]);
-      const tier = host.tier && host.tier !== "unknown" ? h("span", { class: `tierbadge ${host.tier}` }, TIER_LABEL[host.tier]) : null;
-      blocks.push(h("div", { class: "hostcard" },
-        h("div", { class: "head" },
-          gradeBadge(host.grade),
-          h("div", { class: "host grow" },
-            host.service ? h("span", { class: "kindtag" }, host.service) : null,
-            host.host + (host.port && host.port !== (DEFAULT_PORT[host.kind] || 443) ? `:${host.port}` : "")),
-          tier,
-          h("span", { class: "muted small" }, host.status === "unreachable" ? "unreachable" : host.status === "error" ? "error" : `${host.score}/100`)),
-        host.error ? h("div", { class: "error-text small" }, host.error) : null,
-        findings.length ? findings.map(finding) : h("div", { class: "muted small" }, "No key exchange read.")));
+      const port = host.port && host.port !== (DEFAULT_PORT[host.kind] || 443) ? `:${host.port}` : "";
+      rows.push(h("tr", {},
+        h("td", {}, host.service),
+        h("td", { class: "mono" }, host.host + port),
+        h("td", {}, gradeBadge(host.grade)),
+        h("td", {}, host.tier && host.tier !== "unknown" ? h("span", { class: `tierbadge ${host.tier}` }, TIER_LABEL[host.tier]) : h("span", { class: "muted" }, "—")),
+        h("td", { class: "mono small" }, kexName(host)),
+        h("td", {}, issuesCell(host))));
     }
   }
+  blocks.push(h("section", { class: "card" },
+    h("div", { class: "row", style: "justify-content:space-between;margin-top:0" },
+      h("h2", { style: "margin:0" }, "Services"),
+      h("a", { class: "small", href: `/api/domain?d=${encodeURIComponent(data.domain)}` }, "Raw JSON")),
+    h("div", { class: "table-wrap" }, h("table", { class: "report" },
+      h("thead", {}, h("tr", {},
+        h("th", {}, "Service"), h("th", {}, "Endpoint"), h("th", {}, "Grade"),
+        h("th", {}, "Readiness"), h("th", {}, "Key exchange"), h("th", {}, "Issues / fix"))),
+      h("tbody", {}, rows)))));
   return blocks;
+}
+
+function kexName(host) {
+  const f = (host.findings || []).find((x) => ["tls", "ssh", "smtp", "smtps", "imaps", "pop3s"].includes(x.service) && ["ready", "partial", "action"].includes(x.status));
+  if (!f) return host.status === "unreachable" ? "unreachable" : "—";
+  const m = f.title.match(/\(([^)]+)\)/);
+  return m ? m[1] : "—";
+}
+
+function issuesCell(host) {
+  const bad = (host.findings || []).filter((x) => x.status === "action" || x.status === "partial");
+  if (!bad.length) return h("span", { class: "ok-clean" }, "clean");
+  return h("div", { class: "issues" }, bad.map((f) => h("div", { class: "issue" },
+    h("span", { class: `idot ${f.status}` }),
+    h("span", {}, f.title, f.fix ? h("span", { class: "muted" }, " — " + f.fix) : null))));
 }
 
 // ---- Router + poll --------------------------------------------------------------------------

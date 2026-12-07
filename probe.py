@@ -109,13 +109,16 @@ def port_open(host, port, timeout=4):
         return False
 
 
-def discover(host, timeout=4):
-    """Connect-scan the curated crypto ports; return [(port, kind), ...] for the open ones."""
+def discover(host, timeout=3):
+    """Connect-scan the curated crypto ports in parallel; return [(port, kind), ...] for open ones."""
+    import concurrent.futures as cf
     try:
         resolve_public(host)          # one SSRF/resolution check up front
     except (LookupError, PermissionError):
         return []
-    return [(port, kind) for port, kind in DISCOVERY_PORTS if port_open(host, port, timeout)]
+    with cf.ThreadPoolExecutor(max_workers=len(DISCOVERY_PORTS)) as pool:
+        opened = pool.map(lambda pk: port_open(host, pk[0], timeout), DISCOVERY_PORTS)
+    return [pk for pk, ok in zip(DISCOVERY_PORTS, opened) if ok]
 
 
 # --- TLS 1.3 preferred-group probe -------------------------------------------------------------
