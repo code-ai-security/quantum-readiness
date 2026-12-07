@@ -1,6 +1,6 @@
 "use strict";
 const view = document.getElementById("view");
-const state = { poll: null, signature: null, draft: "" };
+const state = { poll: null, signature: null, draft: "", mx: true };
 
 function h(tag, attrs, ...kids) {
   const el = document.createElement(tag);
@@ -28,9 +28,10 @@ function gradeBadge(grade, big) {
   return h("span", { class: `grade ${grade || "none"}${big ? " big" : ""}` }, grade || "—");
 }
 
-const SVC = { tls: "TLS", ssh: "SSH", cert: "Certificate", smtp: "SMTP" };
-const DEFAULT_PORT = { tls: 443, ssh: 22, smtp: 587 };
-const STATUS_ORDER = { action: 0, unknown: 1, ready: 2, info: 3 };
+const SVC = { tls: "TLS", ssh: "SSH/SFTP", cert: "Certificate", smtp: "SMTP", smtps: "SMTPS", imaps: "IMAPS", pop3s: "POP3S" };
+const DEFAULT_PORT = { tls: 443, ssh: 22, smtp: 587, smtps: 465, imaps: 993, pop3s: 995 };
+const STATUS_ORDER = { action: 0, partial: 1, unknown: 2, ready: 3, info: 4 };
+const TIER_LABEL = { cnsa2: "CNSA 2.0", pqc: "PQC (pre-CNSA 2.0)", classical: "Classical", unknown: "—" };
 
 function finding(f) {
   return h("div", { class: "finding" },
@@ -55,7 +56,7 @@ function renderHome(data) {
     if (submitting || !state.draft.trim()) return;
     submitting = true; btn.disabled = true; btn.textContent = "Submitting…";
     try {
-      const r = await api("/api/assess", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ hosts: state.draft }) });
+      const r = await api("/api/assess", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ hosts: state.draft, include_mx: state.mx }) });
       state.draft = "";
       rerender(true);
       void r;
@@ -73,20 +74,24 @@ function renderHome(data) {
         `${s.done} of ${s.total} hosts assessed` + (active ? ` · ${s.running} running, ${s.queued} queued` : " · complete"))
     : h("span", { class: "status muted" }, "No hosts assessed yet.");
 
+  const mxBox = h("input", { type: "checkbox", id: "mx", checked: state.mx, onchange: (e) => { state.mx = e.target.checked; } });
   const blocks = [
     h("section", { class: "card" },
       h("h2", {}, "Assess hosts"),
-      h("p", { class: "muted small" }, "Probes each host for post-quantum readiness: TLS 1.3 key exchange, legacy TLS, certificate, and SSH key exchange. Passive and read-only."),
+      h("p", { class: "muted small" }, "Paste domains and subdomains. Each bare host is port-scanned for crypto services (TLS/web, SSH/SFTP, mail), then every service is checked for its post-quantum key exchange. Passive and read-only."),
       box,
-      h("div", { class: "row" }, btn, statusLine)),
+      h("div", { class: "row" }, btn,
+        h("label", { class: "check", for: "mx" }, mxBox, "Also enumerate & assess mail servers (MX)"),
+        statusLine)),
   ];
 
   const domains = data.domains || [];
+  if (data.progress && data.progress.assessed) blocks.push(progressPanel(data.progress));
   if (domains.length) {
     const ready = domains.filter((d) => d.grade === "A" || d.grade === "B").length;
     const attention = domains.filter((d) => d.action_items > 0).length;
     blocks.push(h("div", { class: "tiles" },
-      tile(data.hosts, "Hosts"),
+      tile(data.hosts, "Services"),
       tile(domains.length, "Domains"),
       tile(ready, "Grade A/B", "good"),
       tile(attention, "Need action", "bad")));
@@ -115,6 +120,27 @@ function tile(value, label, variant) {
     h("div", { class: "value" }, String(value)), h("div", { class: "label" }, label));
 }
 
+// NSA CNSA 2.0 transition progress: a stacked bar across every assessed service endpoint.
+function progressPanel(p) {
+  const seg = (pct, cls, n, label) => pct > 0
+    ? h("div", { class: `seg ${cls}`, style: `width:${pct}%`, title: `${label}: ${n} (${pct}%)` }, pct >= 8 ? `${pct}%` : "")
+    : null;
+  const legend = (cls, n, label) => h("span", { class: "leg" }, h("span", { class: `swatch ${cls}` }), `${label} ${n}`);
+  return h("section", { class: "card" },
+    h("div", { class: "row", style: "justify-content:space-between;margin-top:0" },
+      h("h2", { style: "margin:0" }, "CNSA 2.0 transition progress"),
+      h("span", { class: "muted small" }, `${p.assessed} service endpoint${p.assessed === 1 ? "" : "s"} assessed`)),
+    h("p", { class: "muted small" }, "Per NSA guidance (CNSA 2.0, EO 14412): the goal is ML-KEM-1024 key exchange. ML-KEM-768 counts as progress but is not yet CNSA 2.0."),
+    h("div", { class: "progress" },
+      seg(p.pct_cnsa2, "cnsa2", p.tiers.cnsa2, "CNSA 2.0"),
+      seg(p.pct_pqc, "pqc", p.tiers.pqc, "PQC"),
+      seg(p.pct_classical, "classical", p.tiers.classical, "Classical")),
+    h("div", { class: "legend" },
+      legend("cnsa2", p.tiers.cnsa2, "CNSA 2.0 (ML-KEM-1024)"),
+      legend("pqc", p.tiers.pqc, "PQC, pre-CNSA 2.0 (ML-KEM-768)"),
+      legend("classical", p.tiers.classical, "Classical")));
+}
+
 // ---- Domain detail --------------------------------------------------------------------------
 function renderDomain(data) {
   const blocks = [h("a", { class: "back", href: "#/" }, "← All domains")];
@@ -131,17 +157,25 @@ function renderDomain(data) {
         + (r.score === null ? "" : ` · average readiness ${r.score}/100`)
         + ` · ${r.action_items} action item${r.action_items === 1 ? "" : "s"}`))));
 
-  for (const host of data.hosts) {
-    const findings = [...(host.findings || [])].sort((a, b) => STATUS_ORDER[a.status] - STATUS_ORDER[b.status]);
-    blocks.push(h("div", { class: "hostcard" },
-      h("div", { class: "head" },
-        gradeBadge(host.grade),
-        h("div", { class: "host grow" },
-          host.kind && host.kind !== "tls" ? h("span", { class: "kindtag" }, (host.kind === "ssh" ? "SSH/SFTP" : host.kind.toUpperCase())) : null,
-          host.host + (host.port && host.port !== (DEFAULT_PORT[host.kind] || 443) ? `:${host.port}` : "")),
-        h("span", { class: "muted small" }, host.status === "unreachable" ? "unreachable" : host.status === "error" ? "error" : `${host.score}/100`)),
-      host.error ? h("div", { class: "error-text small" }, host.error) : null,
-      findings.length ? findings.map(finding) : h("div", { class: "muted small" }, "No services responded.")));
+  // group service endpoints by category (Web/TLS, SSH/SFTP, Mail servers)
+  const groups = {};
+  for (const host of data.hosts) (groups[host.category || "Other"] = groups[host.category || "Other"] || []).push(host);
+  for (const [category, hosts] of Object.entries(groups).sort()) {
+    blocks.push(h("h2", { class: "cat" }, category, h("span", { class: "muted small" }, ` · ${hosts.length}`)));
+    for (const host of hosts) {
+      const findings = [...(host.findings || [])].sort((a, b) => STATUS_ORDER[a.status] - STATUS_ORDER[b.status]);
+      const tier = host.tier && host.tier !== "unknown" ? h("span", { class: `tierbadge ${host.tier}` }, TIER_LABEL[host.tier]) : null;
+      blocks.push(h("div", { class: "hostcard" },
+        h("div", { class: "head" },
+          gradeBadge(host.grade),
+          h("div", { class: "host grow" },
+            host.service ? h("span", { class: "kindtag" }, host.service) : null,
+            host.host + (host.port && host.port !== (DEFAULT_PORT[host.kind] || 443) ? `:${host.port}` : "")),
+          tier,
+          h("span", { class: "muted small" }, host.status === "unreachable" ? "unreachable" : host.status === "error" ? "error" : `${host.score}/100`)),
+        host.error ? h("div", { class: "error-text small" }, host.error) : null,
+        findings.length ? findings.map(finding) : h("div", { class: "muted small" }, "No key exchange read.")));
+    }
   }
   return blocks;
 }

@@ -40,40 +40,47 @@ def init_db():
             status TEXT, score INTEGER, grade TEXT, result TEXT)""")
 
 
-SCHEMES = {"mx": "mx", "smtp": "smtp", "smtps": "smtp", "ssh": "ssh", "sftp": "ssh",
-           "https": "tls", "http": "tls", "tls": "tls"}
-DEFAULT_PORT = {"tls": 443, "ssh": 22, "smtp": 587, "mx": 0}
+SCHEMES = {"mx": "mx", "smtp": "smtp", "smtps": "smtps", "ssh": "ssh", "sftp": "ssh",
+           "imaps": "imaps", "pop3s": "pop3s", "https": "tls", "http": "tls", "tls": "tls"}
+DEFAULT_PORT = {"tls": 443, "ssh": 22, "smtp": 587, "smtps": 465, "imaps": 993, "pop3s": 995,
+                "mx": 0, "discover": 0}
+PORT_KIND = {22: "ssh", 25: "smtp", 587: "smtp", 465: "smtps", 993: "imaps", 995: "pop3s"}
 
 
 def parse_hosts(blob):
     """Parse a pasted blob into (host, port, kind) endpoints.
 
-    Kind comes from a scheme (sftp://, ssh://, smtp://, mx:) or is inferred from the port
-    (22→ssh, 25/465/587→smtp), else TLS. 'mx:example.com' expands to the domain's mail servers.
+    A bare host (no scheme, no explicit port) becomes a 'discover' job that port-scans the
+    curated crypto ports. A scheme (sftp://, smtp://, mx:, https://…) or an explicit port fixes
+    the service directly. 'mx:example.com' expands to the domain's mail servers.
     """
     seen, out = set(), []
     for raw in re.split(r"[\s,;]+", blob or ""):
         raw = raw.strip().lower()
         if not raw or raw.startswith("#"):
             continue
-        kind, rest = None, raw
+        kind, rest, scheme = None, raw, False
         m = re.match(r"^([a-z][a-z0-9+.\-]*)://(.+)$", raw)          # scheme://rest
-        m2 = re.match(r"^(mx|smtp|ssh|sftp):([^/:][^/]*)$", raw)      # scheme:rest (e.g. mx:example.com)
+        m2 = re.match(r"^(mx|smtp|smtps|ssh|sftp|imaps|pop3s):([^/:][^/]*)$", raw)  # scheme:rest
         if m and m.group(1) in SCHEMES:
-            kind, rest = SCHEMES[m.group(1)], m.group(2)
+            kind, rest, scheme = SCHEMES[m.group(1)], m.group(2), True
         elif m2 and not m2.group(2).split(":")[0].isdigit():
-            kind, rest = SCHEMES[m2.group(1)], m2.group(2)
+            kind, rest, scheme = SCHEMES[m2.group(1)], m2.group(2), True
         rest = rest.split("/")[0]
-        port = None
+        port, explicit = None, False
         if ":" in rest:
             rest, _, p = rest.partition(":")
-            port = int(p) if p.isdigit() else None
+            if p.isdigit():
+                port, explicit = int(p), True
         if kind is None:
-            kind = "ssh" if port == 22 else "smtp" if port in (25, 465, 587) else "tls"
-        port = port or DEFAULT_PORT[kind]
+            kind = PORT_KIND.get(port, "tls")
         if not HOST_RE.match(rest):
             continue
-        key = (rest, 0 if kind == "mx" else port, kind)
+        if kind == "tls" and not explicit and not scheme:            # bare host → discover its ports
+            kind, port = "discover", 0
+        else:
+            port = port or DEFAULT_PORT.get(kind, 443)
+        key = (rest, 0 if kind in ("mx", "discover") else port, kind)
         if key not in seen:
             seen.add(key)
             out.append((rest, port, kind))
@@ -107,7 +114,12 @@ def worker():
             STATE["queued"] -= 1
             STATE["running"] += 1
         try:
-            if kind == "mx":
+            if kind == "discover":
+                # port-scan the curated crypto ports, assess each open one
+                children = [(host, p, k, origin) for p, k in probe.discover(host)]
+                if children:
+                    _add_jobs(children)
+            elif kind == "mx":
                 # fan out to each mail exchanger, grouped under the domain the user pasted
                 children = [(mx, 25, "smtp", host) for mx in probe.mx_hosts(host)]
                 if children:
@@ -137,7 +149,8 @@ def portfolio():
     results = all_results()
     with LOCK:
         status = dict(STATE)
-    return {"domains": assess.rollup(results), "hosts": len(results), "status": status}
+    return {"domains": assess.rollup(results), "hosts": len(results),
+            "progress": assess.progress(results), "status": status}
 
 
 def domain_detail(domain):
@@ -189,8 +202,12 @@ class Handler(BaseHTTPRequestHandler):
             hosts = parse_hosts(payload.get("hosts", ""))
             if not hosts:
                 return self.send_json({"error": "No valid hostnames found."}, 400)
+            if payload.get("include_mx", True):
+                have_mx = {h for h, p, k in hosts if k == "mx"}
+                domains = {assess.registrable_domain(h) for h, p, k in hosts if k != "mx"}
+                hosts += [(d, 0, "mx") for d in sorted(domains) if d not in have_mx]
             enqueue(hosts)
-            labels = [f"{k}:{h}" if k == "mx" else (f"{h}:{p}" if p not in (443,) else h) for h, p, k in hosts]
+            labels = [f"{k}:{h}" if k in ("mx", "discover") else (f"{h}:{p}" if p != 443 else h) for h, p, k in hosts]
             return self.send_json({"accepted": len(hosts), "hosts": labels})
         if self.path == "/api/clear":
             with connect() as c:

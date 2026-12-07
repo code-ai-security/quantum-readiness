@@ -21,6 +21,9 @@ CLASSIC_GROUPS = {
     0x001D: "X25519", 0x0017: "secp256r1", 0x0018: "secp384r1", 0x0019: "secp521r1",
     0x0100: "ffdhe2048", 0x0101: "ffdhe3072",
 }
+# CNSA 2.0 mandates ML-KEM-1024 (FIPS 203). Of the deployed hybrids, only the ML-KEM-1024 one
+# meets that bar; the ML-KEM-768 hybrids are post-quantum but below CNSA 2.0.
+CNSA2_TLS_GROUPS = {0x11ED}  # SecP384r1MLKEM1024
 
 # --- SSH key-exchange: substrings that mark a post-quantum method ------------------------------
 SSH_PQC_MARKERS = ("mlkem", "kyber", "sntrup", "ntru")
@@ -84,6 +87,35 @@ def _is_private(ip):
 def _connect(host, port, timeout):
     resolve_public(host)
     return socket.create_connection((host, port), timeout=timeout)
+
+
+# Curated set of crypto-bearing ports → the service kind to assess when the port is open.
+DISCOVERY_PORTS = [
+    (443, "tls"), (8443, "tls"),            # web / TLS
+    (22, "ssh"), (2222, "ssh"),             # SSH / SFTP
+    (25, "smtp"), (587, "smtp"),            # SMTP (STARTTLS)
+    (465, "smtps"),                         # SMTP implicit TLS
+    (993, "imaps"), (995, "pop3s"),         # IMAP / POP3 implicit TLS
+]
+
+
+def port_open(host, port, timeout=4):
+    """Quick TCP connect check (public IPs only). Returns True if the port accepts a connection."""
+    try:
+        sock = _connect(host, port, timeout)
+        sock.close()
+        return True
+    except (OSError, LookupError, PermissionError, ValueError):
+        return False
+
+
+def discover(host, timeout=4):
+    """Connect-scan the curated crypto ports; return [(port, kind), ...] for the open ones."""
+    try:
+        resolve_public(host)          # one SSRF/resolution check up front
+    except (LookupError, PermissionError):
+        return []
+    return [(port, kind) for port, kind in DISCOVERY_PORTS if port_open(host, port, timeout)]
 
 
 # --- TLS 1.3 preferred-group probe -------------------------------------------------------------
@@ -186,6 +218,8 @@ def tls_key_exchange(host, port=443, timeout=10, starttls=None):
     finally:
         sock.close()
     group = _selected_group(body) if body[:1] == b"\x02" else None
+    if group in CNSA2_TLS_GROUPS:
+        return "cnsa2", PQC_GROUPS[group]
     if group in PQC_GROUPS:
         return "pqc", PQC_GROUPS[group]
     if group in CLASSIC_GROUPS:
@@ -305,7 +339,9 @@ def ssh_key_exchange(host, port=22, timeout=8):
         if not algos:
             return "unknown", "could not parse KEXINIT"
         pqc = [a for a in algos if any(m in a.lower() for m in SSH_PQC_MARKERS)]
-        return ("pqc" if pqc else "classical"), algos
+        if pqc:
+            return ("cnsa2" if any("mlkem1024" in a.lower() for a in pqc) else "pqc"), algos
+        return "classical", algos
     except OSError as exc:
         return "unknown", str(exc)
     finally:

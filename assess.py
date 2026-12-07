@@ -1,14 +1,28 @@
-"""Per-host quantum-readiness assessment: run the probes, produce findings, and grade.
+"""Per-service quantum-readiness assessment, CNSA 2.0-aware.
 
-A host's grade covers only the services actually present on it. TLS key exchange is weighted
-most heavily because it is the direct 'harvest now, decrypt later' exposure.
+Each open service is graded on the post-quantum tier of its key exchange:
+  cnsa2      ML-KEM-1024 hybrid            — meets CNSA 2.0 (the NSA bar)
+  pqc        ML-KEM-768 hybrid / Kyber     — quantum-resistant, below CNSA 2.0
+  classical  ECDHE / X25519 / RSA          — 'harvest now, decrypt later'
+Web TLS also weighs legacy-protocol acceptance and certificate hygiene.
 """
 import datetime
 
 import probe
 
-# Weight per service. SSH is only counted when it is exposed (otherwise reweighted out).
-WEIGHTS = {"tls_kex": 50, "tls_legacy": 15, "cert": 15, "ssh_kex": 20}
+WEIGHTS_TLS = {"kex": 70, "legacy": 15, "cert": 15}   # web TLS, three dimensions
+TIER_SCORE = {"cnsa2": 100, "pqc": 60, "classical": 0}
+
+# service kind -> how it reads on the dashboard, and which bucket it belongs to
+SERVICE = {
+    "tls":   {"category": "Web / TLS", "label": "TLS"},
+    "ssh":   {"category": "SSH / SFTP", "label": "SSH/SFTP"},
+    "smtp":  {"category": "Mail servers", "label": "SMTP"},
+    "smtps": {"category": "Mail servers", "label": "SMTPS"},
+    "imaps": {"category": "Mail servers", "label": "IMAPS"},
+    "pop3s": {"category": "Mail servers", "label": "POP3S"},
+    "mx":    {"category": "Mail servers", "label": "MX"},
+}
 
 MULTIPART_TLDS = {"co.uk", "org.uk", "gov.uk", "ac.uk", "com.au", "net.au", "org.au",
                   "co.nz", "co.jp", "com.br", "co.in", "com.sg"}
@@ -31,134 +45,100 @@ def _finding(service, status, title, detail="", fix=""):
     return {"service": service, "status": status, "title": title, "detail": detail, "fix": fix}
 
 
-def assess_host(host, port=443, kind="tls"):
-    """Probe one endpoint and return a result dict with findings, score and grade.
-    kind 'ssh' assesses SSH/SFTP on the given port; 'tls' assesses the TLS stack (+ opportunistic SSH:22)."""
-    if kind == "ssh":
-        return _assess_ssh(host, port)
-    if kind == "smtp":
-        return _assess_smtp(host, port)
-    findings = []
-    earned, applicable = 0, 0
-
-    # 1. TLS 1.3 key exchange -------------------------------------------------------------------
-    kstatus, kname = probe.tls_key_exchange(host, port)
-    if kstatus == "pqc":
-        applicable += WEIGHTS["tls_kex"]; earned += WEIGHTS["tls_kex"]
-        findings.append(_finding("tls", "ready", f"Post-quantum TLS key exchange ({kname})",
-                                 "The server prefers an ML-KEM hybrid — quantum-resistant key exchange."))
-        tls_up = True
-    elif kstatus == "classical":
-        applicable += WEIGHTS["tls_kex"]
-        findings.append(_finding("tls", "action", f"Classical TLS key exchange only ({kname})",
-                                 "Traffic captured today could be decrypted by a future quantum computer "
-                                 "('harvest now, decrypt later').",
-                                 "Enable TLS 1.3 hybrid ML-KEM (X25519MLKEM768) at whatever terminates TLS — "
-                                 "often a single CDN setting, or OpenSSL 3.5+/BoringSSL on a self-hosted origin."))
-        tls_up = True
-    else:
-        findings.append(_finding("tls", "unknown", "TLS key exchange not assessed", kname))
-        tls_up = False
-
-    # 2. Legacy TLS -----------------------------------------------------------------------------
-    if tls_up:
-        legacy = probe.tls_legacy_accepts(host, port)
-        applicable += WEIGHTS["tls_legacy"]
-        if legacy:
-            findings.append(_finding("tls", "action", f"Accepts deprecated {' and '.join(legacy)}",
-                                     "Deprecated protocols weaken the channel independent of the key exchange.",
-                                     "Disable TLS 1.0/1.1 and require TLS 1.2 or newer."))
-        else:
-            earned += WEIGHTS["tls_legacy"]
-            findings.append(_finding("tls", "ready", "No deprecated TLS versions", "TLS 1.0 and 1.1 are refused."))
-
-    # 3. Certificate ----------------------------------------------------------------------------
-    if tls_up:
-        cert = probe.tls_certificate(host, port)
-        applicable += WEIGHTS["cert"]
-        if cert["ok"]:
-            earned += WEIGHTS["cert"]
-            findings.append(_finding("cert", "info",
-                                     f"Certificate signature: {cert['sig_alg']} (classical)",
-                                     f"Issued by {cert['issuer']}, valid until {cert['not_after']}. Public CAs do "
-                                     "not yet issue post-quantum certificate signatures, so this is expected and "
-                                     "not scored against the host."))
-        else:
-            findings.append(_finding("cert", "action", "Certificate problem", cert["error"] or "validation failed",
-                                     "Install a valid certificate from a trusted CA with the full chain."))
-
-    # 4. SSH key exchange -----------------------------------------------------------------------
-    sstatus, salgos = probe.ssh_key_exchange(host, 22)
-    if sstatus == "pqc":
-        applicable += WEIGHTS["ssh_kex"]; earned += WEIGHTS["ssh_kex"]
-        preferred = salgos[0] if salgos else ""
-        findings.append(_finding("ssh", "ready", "Post-quantum SSH key exchange",
-                                 f"Server offers {', '.join(a for a in salgos if any(m in a.lower() for m in probe.SSH_PQC_MARKERS))}."
-                                 + (f" Most-preferred: {preferred}." if preferred else "")))
-    elif sstatus == "classical":
-        applicable += WEIGHTS["ssh_kex"]
-        findings.append(_finding("ssh", "action", "Classical SSH key exchange only",
-                                 "SSH session keys are exposed to 'harvest now, decrypt later'.",
-                                 "Upgrade to OpenSSH 9.x+ and enable a PQC KexAlgorithm such as "
-                                 "mlkem768x25519-sha256 or sntrup761x25519-sha512@openssh.com."))
-    elif sstatus == "unknown":
-        findings.append(_finding("ssh", "unknown", "SSH present but not assessed",
-                                 salgos if isinstance(salgos, str) else ""))
-    # 'absent' → SSH not exposed: neutral, no finding, no weight.
-
-    score = round(earned / applicable * 100) if applicable else None
-    status = "done" if applicable else "unreachable"
-    return _result(host, port, "tls", status, score, findings)
+def _kex_finding(service, status, name):
+    """A key-exchange finding plus its score and CNSA 2.0 tier, for any protocol."""
+    if status == "cnsa2":
+        return (_finding(service, "ready", f"CNSA 2.0 key exchange ({name})",
+                         "ML-KEM-1024 hybrid — meets CNSA 2.0 for key establishment."), 100, "cnsa2")
+    if status == "pqc":
+        return (_finding(service, "partial", f"Post-quantum, below CNSA 2.0 ({name})",
+                         "ML-KEM-768: quantum-resistant, but CNSA 2.0 requires ML-KEM-1024.",
+                         "Adopt ML-KEM-1024 (TLS SecP384r1MLKEM1024, SSH mlkem1024-*) as servers add it."), 60, "pqc")
+    if status == "classical":
+        return (_finding(service, "action", f"Classical key exchange only ({name})",
+                         "Exposed to 'harvest now, decrypt later': traffic captured today could be decrypted later.",
+                         "Enable an ML-KEM hybrid key exchange — ML-KEM-1024 to reach CNSA 2.0."), 0, "classical")
+    return (_finding(service, "unknown", "Key exchange not assessed", str(name)), None, "unknown")
 
 
-def _result(host, port, kind, status, score, findings):
+def _result(host, port, kind, status, score, findings, tier):
+    svc = SERVICE.get(kind, {"category": "Other", "label": kind.upper()})
     return {
-        "host": host, "port": port, "kind": kind, "domain": registrable_domain(host),
+        "host": host, "port": port, "kind": kind, "service": svc["label"], "category": svc["category"],
+        "domain": registrable_domain(host),
         "assessed": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
-        "status": status, "score": score, "grade": grade_for(score),
+        "status": status, "score": score, "grade": grade_for(score), "tier": tier,
         "findings": findings,
-        "summary": {s: sum(1 for f in findings if f["status"] == s) for s in ("ready", "action", "unknown", "info")},
+        "summary": {s: sum(1 for f in findings if f["status"] == s) for s in ("ready", "partial", "action", "unknown", "info")},
     }
 
 
+def assess_host(host, port=443, kind="tls"):
+    """Probe one service endpoint and return a result dict with findings, score, grade and CNSA 2.0 tier."""
+    if kind == "ssh":
+        return _assess_ssh(host, port)
+    if kind == "smtp":
+        status, name = probe.tls_key_exchange(host, port, starttls="smtp")
+        return _assess_single(host, port, "smtp", status, name)
+    if kind in ("smtps", "imaps", "pop3s"):
+        status, name = probe.tls_key_exchange(host, port)          # implicit TLS (465/993/995)
+        return _assess_single(host, port, kind, status, name)
+    return _assess_web_tls(host, port)
+
+
+def _assess_single(host, port, kind, status, name):
+    """A service graded on its key exchange alone (SSH, SMTP, IMAPS, POP3S)."""
+    finding, score, tier = _kex_finding(kind, status, name)
+    return _result(host, port, kind, "done" if score is not None else "unreachable", score, [finding], tier)
+
+
 def _assess_ssh(host, port):
-    """SFTP runs over SSH, so this grades SFTP too: the SSH key exchange is what matters."""
-    sstatus, salgos = probe.ssh_key_exchange(host, port)
-    if sstatus == "pqc":
-        preferred = salgos[0] if salgos else ""
-        pqc = ", ".join(a for a in salgos if any(m in a.lower() for m in probe.SSH_PQC_MARKERS))
-        f = _finding("ssh", "ready", "Post-quantum SSH / SFTP key exchange",
-                     f"Server offers {pqc}." + (f" Most-preferred: {preferred}." if preferred else ""))
-        return _result(host, port, "ssh", "done", 100, [f])
-    if sstatus == "classical":
-        f = _finding("ssh", "action", "Classical SSH / SFTP key exchange only",
-                     "SFTP runs over SSH; its session keys are exposed to 'harvest now, decrypt later'.",
-                     "Upgrade to OpenSSH 9.x+ and enable a PQC KexAlgorithm such as "
-                     "mlkem768x25519-sha256 or sntrup761x25519-sha512@openssh.com.")
-        return _result(host, port, "ssh", "done", 0, [f])
-    detail = salgos if isinstance(salgos, str) else ""
-    note = "No SSH / SFTP service reachable" if sstatus == "absent" else "SSH present but not assessed"
-    return _result(host, port, "ssh", "unreachable", None, [_finding("ssh", "unknown", note, detail)])
+    status, algos = probe.ssh_key_exchange(host, port)
+    if status in ("cnsa2", "pqc", "classical"):
+        return _assess_single(host, port, "ssh", status, algos[0] if algos else "")
+    note = "No SSH / SFTP service reachable" if status == "absent" else "SSH present but not assessed"
+    return _result(host, port, "ssh", "unreachable", None,
+                   [_finding("ssh", "unknown", note, algos if isinstance(algos, str) else "")], "unknown")
 
 
-def _assess_smtp(host, port):
-    """Mail transport (SMTP) readiness: STARTTLS, then the TLS 1.3 key exchange the server prefers."""
-    kstatus, kname = probe.tls_key_exchange(host, port, starttls="smtp")
-    if kstatus == "pqc":
-        f = _finding("smtp", "ready", f"Post-quantum SMTP key exchange ({kname})",
-                     "The mail server negotiates an ML-KEM hybrid over STARTTLS.")
-        return _result(host, port, "smtp", "done", 100, [f])
-    if kstatus == "classical":
-        f = _finding("smtp", "action", f"Classical SMTP key exchange only ({kname})",
-                     "Mail in transit is exposed to 'harvest now, decrypt later'.",
-                     "Enable TLS 1.3 hybrid ML-KEM on the mail server / mail gateway once supported.")
-        return _result(host, port, "smtp", "done", 0, [f])
-    return _result(host, port, "smtp", "unreachable", None,
-                   [_finding("smtp", "unknown", "SMTP STARTTLS not assessed", kname)])
+def _assess_web_tls(host, port):
+    findings, earned, applicable, tier = [], 0, 0, "unknown"
+    kstatus, kname = probe.tls_key_exchange(host, port)
+    if kstatus in ("cnsa2", "pqc", "classical"):
+        f, kscore, tier = _kex_finding("tls", kstatus, kname)
+        findings.append(f)
+        applicable += WEIGHTS_TLS["kex"]
+        earned += round(WEIGHTS_TLS["kex"] * kscore / 100)
+        up = True
+    else:
+        findings.append(_finding("tls", "unknown", "TLS key exchange not assessed", kname))
+        up = False
+    if up:
+        legacy = probe.tls_legacy_accepts(host, port)
+        applicable += WEIGHTS_TLS["legacy"]
+        if legacy:
+            findings.append(_finding("tls", "action", f"Accepts deprecated {' and '.join(legacy)}",
+                                     "Deprecated protocols weaken the channel independent of the key exchange.",
+                                     "Disable TLS 1.0 and 1.1 and require TLS 1.2 or newer."))
+        else:
+            earned += WEIGHTS_TLS["legacy"]
+            findings.append(_finding("tls", "ready", "No deprecated TLS versions", "TLS 1.0 and 1.1 are refused."))
+        cert = probe.tls_certificate(host, port)
+        applicable += WEIGHTS_TLS["cert"]
+        if cert["ok"]:
+            earned += WEIGHTS_TLS["cert"]
+            findings.append(_finding("cert", "info", f"Certificate signature: {cert['sig_alg']} (classical)",
+                                     f"Issued by {cert['issuer']}, valid until {cert['not_after']}. Public CAs do not yet "
+                                     "issue post-quantum (ML-DSA) signatures; CNSA 2.0 will require ML-DSA-87 once available."))
+        else:
+            findings.append(_finding("cert", "action", "Certificate problem", cert["error"] or "validation failed",
+                                     "Install a valid certificate from a trusted CA, with the full chain."))
+    score = round(earned / applicable * 100) if applicable else None
+    return _result(host, port, "tls", "done" if applicable else "unreachable", score, findings, tier)
 
 
 def rollup(results):
-    """Group host results by registrable domain with an averaged grade, worst-first."""
+    """Group results by registrable domain with an averaged grade, worst-first."""
     domains = {}
     for r in results:
         domains.setdefault(r["domain"], []).append(r)
@@ -166,12 +146,28 @@ def rollup(results):
     for domain, hosts in domains.items():
         scored = [h["score"] for h in hosts if h["score"] is not None]
         score = round(sum(scored) / len(scored)) if scored else None
-        action = sum(1 for h in hosts for f in h["findings"] if f["status"] == "action")
-        ready = sum(1 for h in hosts for f in h["findings"] if f["status"] == "ready")
         out.append({
             "domain": domain, "hosts": len(hosts), "score": score, "grade": grade_for(score),
-            "action_items": action, "ready_items": ready,
-            "hostnames": sorted(h["host"] for h in hosts),
+            "action_items": sum(1 for h in hosts for f in h["findings"] if f["status"] == "action"),
+            "partial_items": sum(1 for h in hosts for f in h["findings"] if f["status"] == "partial"),
+            "ready_items": sum(1 for h in hosts for f in h["findings"] if f["status"] == "ready"),
+            "tiers": _tier_counts(hosts),
         })
     out.sort(key=lambda d: (d["score"] is None, d["score"] if d["score"] is not None else 0))
     return out
+
+
+def _tier_counts(results):
+    counts = {"cnsa2": 0, "pqc": 0, "classical": 0, "unknown": 0}
+    for r in results:
+        counts[r.get("tier", "unknown")] = counts.get(r.get("tier", "unknown"), 0) + 1
+    return counts
+
+
+def progress(results):
+    """Fleet-wide CNSA 2.0 transition progress: how many endpoints at each tier."""
+    t = _tier_counts(results)
+    assessed = t["cnsa2"] + t["pqc"] + t["classical"]
+    pct = lambda n: round(100 * n / assessed) if assessed else 0  # noqa: E731
+    return {"tiers": t, "assessed": assessed,
+            "pct_cnsa2": pct(t["cnsa2"]), "pct_pqc": pct(t["pqc"]), "pct_classical": pct(t["classical"])}
