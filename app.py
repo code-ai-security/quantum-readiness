@@ -120,8 +120,10 @@ def worker():
                 if children:
                     _add_jobs(children)
             elif kind == "mx":
-                # fan out to each mail exchanger, grouped under the domain the user pasted
-                children = [(mx, 25, "smtp", host) for mx in probe.mx_hosts(host)]
+                # fan out to each mail exchanger, grouped under the domain the user pasted.
+                # Discover its crypto ports rather than assuming 25: real MX hosts answer TLS
+                # on 465 (implicit) and 587/25 (STARTTLS), and 25 is often blocked outbound.
+                children = [(mx, 0, "discover", host) for mx in probe.mx_hosts(host)]
                 if children:
                     _add_jobs(children)
             else:
@@ -161,11 +163,13 @@ def domain_detail(domain):
 
 
 def csv_export():
-    rows = ["host,domain,port,kind,grade,score,status,action_items,ready_items"]
+    rows = ["host,domain,port,kind,grade,score,tier,digicert_pqc,status,action_items,ready_items"]
     for r in all_results():
         s = r.get("summary", {})
+        dc = r.get("digicert")
+        dc_str = "" if dc is None else ("pass" if dc.get("pass") else "fail")
         rows.append(f'{r["host"]},{r["domain"]},{r.get("port",443)},{r.get("kind","tls")},{r.get("grade") or ""},'
-                    f'{r.get("score") if r.get("score") is not None else ""},{r.get("status","")},'
+                    f'{r.get("score") if r.get("score") is not None else ""},{r.get("tier","")},{dc_str},{r.get("status","")},'
                     f'{s.get("action",0)},{s.get("ready",0)}')
     return "\n".join(rows) + "\n"
 

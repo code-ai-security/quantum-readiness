@@ -11,19 +11,32 @@ import urllib.parse
 
 # --- TLS 1.3 key-exchange groups ---------------------------------------------------------------
 # ML-KEM hybrids = quantum-resistant key exchange.
+# TLS 1.3 NamedGroup codepoints for post-quantum key agreement. Values are the registered
+# wire codepoints (not vendor labels): ML-KEM hybrids are RFC 10024, pure ML-KEM is
+# draft-ietf-tls-mlkem (IANA 512/513/514 = 0x0200-0x0202). Kyber draft hybrids predate the
+# standard but are still offered by some servers.
 PQC_GROUPS = {
-    0x11EC: "X25519MLKEM768",
-    0x6399: "X25519Kyber768Draft00",
+    # ML-KEM hybrids (RFC 10024)
     0x11EB: "SecP256r1MLKEM768",
+    0x11EC: "X25519MLKEM768",
     0x11ED: "SecP384r1MLKEM1024",
+    # Pure ML-KEM (draft-ietf-tls-mlkem)
+    0x0200: "MLKEM512",
+    0x0201: "MLKEM768",
+    0x0202: "MLKEM1024",
+    # Pre-standard Kyber hybrid still seen in the wild (Cloudflare draft)
+    0x6399: "X25519Kyber768Draft00",
 }
 CLASSIC_GROUPS = {
     0x001D: "X25519", 0x0017: "secp256r1", 0x0018: "secp384r1", 0x0019: "secp521r1",
-    0x0100: "ffdhe2048", 0x0101: "ffdhe3072",
+    0x001E: "X448",
+    0x001F: "brainpoolP256r1tls13", 0x0020: "brainpoolP384r1tls13", 0x0021: "brainpoolP512r1tls13",
+    0x0100: "ffdhe2048", 0x0101: "ffdhe3072", 0x0102: "ffdhe4096",
+    0x0103: "ffdhe6144", 0x0104: "ffdhe8192",
 }
-# CNSA 2.0 mandates ML-KEM-1024 (FIPS 203). Of the deployed hybrids, only the ML-KEM-1024 one
-# meets that bar; the ML-KEM-768 hybrids are post-quantum but below CNSA 2.0.
-CNSA2_TLS_GROUPS = {0x11ED}  # SecP384r1MLKEM1024
+# CNSA 2.0 mandates ML-KEM-1024 (FIPS 203) for key establishment. Both the ML-KEM-1024 hybrid
+# and standalone ML-KEM-1024 meet that bar; every ML-KEM-768/512 group is post-quantum but below it.
+CNSA2_TLS_GROUPS = {0x11ED, 0x0202}  # SecP384r1MLKEM1024 (hybrid), MLKEM1024 (standalone)
 
 # --- SSH key-exchange: substrings that mark a post-quantum method ------------------------------
 SSH_PQC_MARKERS = ("mlkem", "kyber", "sntrup", "ntru")
@@ -125,7 +138,9 @@ def discover(host, timeout=3):
 def _client_hello(host):
     """A TLS 1.3 ClientHello with an EMPTY key_share, so the server answers with a
     HelloRetryRequest naming its single most-preferred group — no key generation needed."""
-    groups = [0x11EC, 0x6399, 0x11EB, 0x11ED, 0x001D, 0x0017, 0x0018]
+    # Advertise every group we can classify so the HelloRetryRequest reveals the server's true
+    # top preference — CNSA 2.0 ML-KEM-1024 groups first, then other PQC, then classical.
+    groups = [0x11ED, 0x0202, 0x11EC, 0x11EB, 0x0201, 0x0200, 0x6399, 0x001D, 0x0017, 0x0018]
     exts = b"\x00\x2b" + _u16(3) + b"\x02\x03\x04"                      # supported_versions: TLS 1.3
     gl = b"".join(_u16(g) for g in groups)
     exts += b"\x00\x0a" + _u16(len(gl) + 2) + _u16(len(gl)) + gl         # supported_groups

@@ -162,7 +162,7 @@ function renderDomain(data) {
   for (const host of data.hosts) (groups[host.category || "Other"] = groups[host.category || "Other"] || []).push(host);
   const rows = [];
   for (const [category, hosts] of Object.entries(groups).sort()) {
-    rows.push(h("tr", { class: "subhead" }, h("td", { colspan: 6 }, `${category} · ${hosts.length}`)));
+    rows.push(h("tr", { class: "subhead" }, h("td", { colspan: 7 }, `${category} · ${hosts.length}`)));
     hosts.sort((a, b) => (a.score == null) - (b.score == null) || (a.score ?? 0) - (b.score ?? 0));
     for (const host of hosts) {
       const port = host.port && host.port !== (DEFAULT_PORT[host.kind] || 443) ? `:${host.port}` : "";
@@ -172,6 +172,7 @@ function renderDomain(data) {
         h("td", {}, gradeBadge(host.grade)),
         h("td", {}, host.tier && host.tier !== "unknown" ? h("span", { class: `tierbadge ${host.tier}` }, TIER_LABEL[host.tier]) : h("span", { class: "muted" }, "—")),
         h("td", { class: "mono small" }, kexName(host)),
+        h("td", {}, digicertCell(host)),
         h("td", {}, issuesCell(host))));
     }
   }
@@ -182,24 +183,39 @@ function renderDomain(data) {
     h("div", { class: "table-wrap" }, h("table", { class: "report" },
       h("thead", {}, h("tr", {},
         h("th", {}, "Service"), h("th", {}, "Endpoint"), h("th", {}, "Grade"),
-        h("th", {}, "Readiness"), h("th", {}, "Key exchange"), h("th", {}, "Issues / fix"))),
-      h("tbody", {}, rows)))));
+        h("th", {}, "Readiness"), h("th", {}, "Key exchange"), h("th", {}, "DigiCert PQC"), h("th", {}, "Issues / fix"))),
+      h("tbody", {}, rows)))),
+    h("p", { class: "muted small", style: "margin:8px 2px 0" },
+      "DigiCert PQC mirrors the digicert.com/pqc-checker criteria (TLS 1.3 + an ML-KEM key exchange), computed locally — no call to DigiCert. “Readiness” is the stricter CNSA 2.0 tier (ML-KEM-1024)."));
   return blocks;
 }
 
 function kexName(host) {
   const f = (host.findings || []).find((x) => ["tls", "ssh", "smtp", "smtps", "imaps", "pop3s"].includes(x.service) && ["ready", "partial", "action"].includes(x.status));
-  if (!f) return host.status === "unreachable" ? "unreachable" : "—";
+  if (!f) return (host.status === "unreachable" || host.score === null) ? "not scanned" : "—";
   const m = f.title.match(/\(([^)]+)\)/);
   return m ? m[1] : "—";
 }
 
 function issuesCell(host) {
+  if (host.status === "error") return h("span", { class: "muted" }, "error — not scanned");
+  if (host.status === "unreachable" || host.score === null)
+    return h("span", { class: "muted" }, "not scanned (unreachable)");
   const bad = (host.findings || []).filter((x) => x.status === "action" || x.status === "partial");
   if (!bad.length) return h("span", { class: "ok-clean" }, "clean");
   return h("div", { class: "issues" }, bad.map((f) => h("div", { class: "issue" },
     h("span", { class: `idot ${f.status}` }),
     h("span", {}, f.title, f.fix ? h("span", { class: "muted" }, " — " + f.fix) : null))));
+}
+
+// DigiCert PQC Checker equivalent (digicert.com/pqc-checker): TLS 1.3 + an ML-KEM key exchange.
+// Computed locally from the probe data; no call to DigiCert. null -> not a TLS service / not scanned.
+function digicertCell(host) {
+  const d = host.digicert;
+  if (!d) return h("span", { class: "muted" }, "—");
+  return h("span", { class: `dcbadge ${d.pass ? "pass" : "fail"}`,
+    title: `DigiCert PQC criteria — TLS 1.3: ${d.tls13 ? "yes" : "no"} · quantum-safe key exchange: ${d.pq_groups ? "yes" : "no"}` },
+    d.pass ? "PASS" : "FAIL");
 }
 
 // ---- All services: one flat review table across every domain --------------------------------
@@ -215,6 +231,7 @@ function renderAll(hosts) {
       h("td", {}, gradeBadge(host.grade)),
       h("td", {}, host.tier && host.tier !== "unknown" ? h("span", { class: `tierbadge ${host.tier}` }, TIER_LABEL[host.tier]) : h("span", { class: "muted" }, "—")),
       h("td", { class: "mono small" }, kexName(host)),
+      h("td", {}, digicertCell(host)),
       h("td", {}, issuesCell(host)));
   });
   blocks.push(h("section", { class: "card" },
@@ -225,7 +242,7 @@ function renderAll(hosts) {
       ? h("div", { class: "table-wrap" }, h("table", { class: "report" },
           h("thead", {}, h("tr", {},
             h("th", {}, "Domain"), h("th", {}, "Service"), h("th", {}, "Endpoint"), h("th", {}, "Grade"),
-            h("th", {}, "Readiness"), h("th", {}, "Key exchange"), h("th", {}, "Issues / fix"))),
+            h("th", {}, "Readiness"), h("th", {}, "Key exchange"), h("th", {}, "DigiCert PQC"), h("th", {}, "Issues / fix"))),
           h("tbody", {}, rows)))
       : h("div", { class: "empty" }, "Nothing assessed yet.")));
   return blocks;

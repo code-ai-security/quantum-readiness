@@ -13,6 +13,24 @@ import probe
 WEIGHTS_TLS = {"kex": 70, "legacy": 15, "cert": 15}   # web TLS, three dimensions
 TIER_SCORE = {"cnsa2": 100, "pqc": 60, "classical": 0}
 
+# Services whose key exchange rides on TLS — the only ones the DigiCert check applies to.
+TLS_KINDS = {"tls", "smtp", "smtps", "imaps", "pop3s"}
+
+
+def digicert_check(tier):
+    """DigiCert PQC Checker equivalent, computed locally (no call to DigiCert).
+
+    digicert.com/pqc-checker tests exactly two things on a TLS endpoint: that TLS 1.3 is in
+    use, and that a quantum-safe key exchange (ML-KEM, e.g. X25519MLKEM768) is offered. Our
+    key-exchange probe uses a TLS 1.3 ClientHello, so a named group coming back means TLS 1.3
+    negotiated; an ML-KEM group means the PQ check passes. Returns None when the key exchange
+    could not be assessed (so the UI shows 'not scanned', never a false FAIL).
+    """
+    if tier not in ("cnsa2", "pqc", "classical"):
+        return None
+    pq = tier in ("cnsa2", "pqc")
+    return {"tls13": True, "pq_groups": pq, "pass": pq}
+
 # service kind -> how it reads on the dashboard, and which bucket it belongs to
 SERVICE = {
     "tls":   {"category": "Web / TLS", "label": "TLS"},
@@ -68,6 +86,7 @@ def _result(host, port, kind, status, score, findings, tier):
         "domain": registrable_domain(host),
         "assessed": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         "status": status, "score": score, "grade": grade_for(score), "tier": tier,
+        "digicert": digicert_check(tier) if kind in TLS_KINDS else None,
         "findings": findings,
         "summary": {s: sum(1 for f in findings if f["status"] == s) for s in ("ready", "partial", "action", "unknown", "info")},
     }
