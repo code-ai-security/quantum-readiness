@@ -28,8 +28,8 @@ function gradeBadge(grade, big) {
   return h("span", { class: `grade ${grade || "none"}${big ? " big" : ""}` }, grade || "—");
 }
 
-const SVC = { tls: "TLS", ssh: "SSH/SFTP", cert: "Certificate", smtp: "SMTP", smtps: "SMTPS", imaps: "IMAPS", pop3s: "POP3S" };
-const DEFAULT_PORT = { tls: 443, ssh: 22, smtp: 587, smtps: 465, imaps: 993, pop3s: 995 };
+const SVC = { tls: "TLS", ssh: "SSH/SFTP", cert: "Certificate", smtp: "SMTP", smtps: "SMTPS", imaps: "IMAPS", pop3s: "POP3S", ike: "IKEv2/IPsec" };
+const DEFAULT_PORT = { tls: 443, ssh: 22, smtp: 587, smtps: 465, imaps: 993, pop3s: 995, ike: 500 };
 const STATUS_ORDER = { action: 0, partial: 1, unknown: 2, ready: 3, info: 4 };
 const TIER_LABEL = { cnsa2: "CNSA 2.0", pqc: "PQC (pre-CNSA 2.0)", classical: "Classical", unknown: "—" };
 
@@ -191,7 +191,7 @@ function renderDomain(data) {
 }
 
 function kexName(host) {
-  const f = (host.findings || []).find((x) => ["tls", "ssh", "smtp", "smtps", "imaps", "pop3s"].includes(x.service) && ["ready", "partial", "action"].includes(x.status));
+  const f = (host.findings || []).find((x) => ["tls", "ssh", "smtp", "smtps", "imaps", "pop3s", "ike"].includes(x.service) && ["ready", "partial", "action"].includes(x.status));
   if (!f) return (host.status === "unreachable" || host.score === null) ? "not scanned" : "—";
   const m = f.title.match(/\(([^)]+)\)/);
   return m ? m[1] : "—";

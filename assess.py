@@ -40,6 +40,7 @@ SERVICE = {
     "imaps": {"category": "Mail servers", "label": "IMAPS"},
     "pop3s": {"category": "Mail servers", "label": "POP3S"},
     "mx":    {"category": "Mail servers", "label": "MX"},
+    "ike":   {"category": "VPN / IPsec", "label": "IKEv2"},
 }
 
 MULTIPART_TLDS = {"co.uk", "org.uk", "gov.uk", "ac.uk", "com.au", "net.au", "org.au",
@@ -96,6 +97,8 @@ def assess_host(host, port=443, kind="tls"):
     """Probe one service endpoint and return a result dict with findings, score, grade and CNSA 2.0 tier."""
     if kind == "ssh":
         return _assess_ssh(host, port)
+    if kind == "ike":
+        return _assess_ike(host, port)
     if kind == "smtp":
         status, name = probe.tls_key_exchange(host, port, starttls="smtp")
         return _assess_single(host, port, "smtp", status, name)
@@ -118,6 +121,31 @@ def _assess_ssh(host, port):
     note = "No SSH / SFTP service reachable" if status == "absent" else "SSH present but not assessed"
     return _result(host, port, "ssh", "unreachable", None,
                    [_finding("ssh", "unknown", note, algos if isinstance(algos, str) else "")], "unknown")
+
+
+def _assess_ike(host, port):
+    """IKEv2 / IPsec, graded on the key-exchange group the responder prefers.
+
+    ML-KEM in IKEv2 is a standalone key-exchange group (draft-ietf-ipsecme-ikev2-mlkem),
+    not a hybrid, so the wording differs from the TLS/SSH findings.
+    """
+    status, name = probe.ike_probe(host, port)
+    if status == "cnsa2":
+        return _result(host, port, "ike", "done", 100, [_finding(
+            "ike", "ready", f"CNSA 2.0 IKE key exchange ({name})",
+            "IKEv2 negotiates ML-KEM-1024 — meets CNSA 2.0 for IPsec key establishment.")], "cnsa2")
+    if status == "pqc":
+        return _result(host, port, "ike", "done", 60, [_finding(
+            "ike", "partial", f"Post-quantum, below CNSA 2.0 ({name})",
+            "IKEv2 offers ML-KEM-512/768; CNSA 2.0 requires ML-KEM-1024.",
+            "Offer ML-KEM-1024 (IKEv2 key-exchange group 37) per RFC 9370 / draft-ietf-ipsecme-ikev2-mlkem.")], "pqc")
+    if status == "classical":
+        return _result(host, port, "ike", "done", 0, [_finding(
+            "ike", "action", f"Classical IKE key exchange only ({name})",
+            "IPsec negotiates a classical group (MODP/ECP/Curve) — exposed to harvest-now, decrypt-later.",
+            "Add an ML-KEM key exchange in IKEv2 (group 37 = ML-KEM-1024) via RFC 9370 multiple key exchanges.")], "classical")
+    note = "No IKEv2 / IPsec responder on UDP 500" if status == "absent" else f"IKEv2 present but key exchange not assessed — {name}"
+    return _result(host, port, "ike", "unreachable", None, [_finding("ike", "unknown", note, "")], "unknown")
 
 
 def _assess_web_tls(host, port):

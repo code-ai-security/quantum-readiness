@@ -7,6 +7,7 @@ credentials, no data, no exploitation. Stdlib only.
 import os
 import socket
 import ssl
+import struct
 import urllib.parse
 
 # --- TLS 1.3 key-exchange groups ---------------------------------------------------------------
@@ -402,3 +403,149 @@ def _parse_kexinit(body):
         return [n for n in names.split(",") if n]
     except (IndexError, ValueError):
         return []
+
+
+# --- IKEv2 / IPsec key-exchange probe ----------------------------------------------------------
+# A single IKE_SA_INIT (RFC 7296) over UDP/500 that offers many key-exchange (Transform Type 4)
+# groups and reads which one the responder prefers — either from the SA it returns, or from an
+# INVALID_KE_PAYLOAD notify naming its choice. No full handshake, no crypto: read-only.
+# ML-KEM groups are from draft-ietf-ipsecme-ikev2-mlkem; multiple KE is RFC 9370.
+IKE_KE_GROUPS = {
+    1: "MODP-768", 2: "MODP-1024", 5: "MODP-1536", 14: "MODP-2048", 15: "MODP-3072",
+    16: "MODP-4096", 17: "MODP-6144", 18: "MODP-8192", 19: "ECP-256", 20: "ECP-384",
+    21: "ECP-521", 24: "MODP-2048-256", 31: "Curve25519", 32: "Curve448",
+    33: "GOST3410-2012-256", 34: "GOST3410-2012-512",
+    35: "ml-kem-512", 36: "ml-kem-768", 37: "ml-kem-1024",
+}
+IKE_PQC_GROUPS = {35, 36, 37}
+IKE_CNSA2_GROUPS = {37}                       # ml-kem-1024
+
+# IKEv2 transform types / ids we offer (all well-known IANA codepoints).
+_IKE_ENCR = [(20, 256), (12, 256)]            # AES-GCM-16, AES-CBC — with 256-bit key-length attr
+_IKE_PRF = [7, 6, 5]                          # HMAC-SHA2-512 / 384 / 256
+_IKE_INTEG = [14, 13, 12, 0]                  # HMAC-SHA2-512/384/256-trunc, NONE (for AEAD)
+_IKE_OFFER_GROUPS = [37, 36, 35, 31, 21, 20, 19, 15, 14]   # ML-KEM first, then classical
+_IKE_KE_PAYLOAD_GROUP = 31                    # the group our KE value is for (Curve25519, 32 bytes)
+
+NOTIFY_INVALID_KE = 17
+NOTIFY_NO_PROPOSAL = 14
+NOTIFY_COOKIE = 16390
+
+
+def _ike_transform(last, ttype, tid, keylen=None):
+    attrs = b""
+    if keylen is not None:                    # Key Length attribute (type 14), TV form
+        attrs = struct.pack(">HH", 0x800E, keylen)
+    body = struct.pack(">BBHBBH", 0 if last else 3, 0, 8 + len(attrs), ttype, 0, tid) + attrs
+    return body
+
+
+def _ike_sa_init():
+    """Build an IKE_SA_INIT request: SA (many KE groups) + KE + Nonce."""
+    transforms = []
+    items = ([("ENCR", tid, kl) for tid, kl in _IKE_ENCR]
+             + [("PRF", tid, None) for tid in _IKE_PRF]
+             + [("INTEG", tid, None) for tid in _IKE_INTEG]
+             + [("KE", g, None) for g in _IKE_OFFER_GROUPS])
+    tmap = {"ENCR": 1, "PRF": 2, "INTEG": 3, "KE": 4}
+    for i, (kind, tid, kl) in enumerate(items):
+        transforms.append(_ike_transform(i == len(items) - 1, tmap[kind], tid, kl))
+    tbytes = b"".join(transforms)
+    # Proposal: last(0), reserved, length, num(1), protocol IKE(1), SPI size(0), #transforms
+    prop = struct.pack(">BBHBBBB", 0, 0, 8 + len(tbytes), 1, 1, 0, len(items)) + tbytes
+    # SA payload (next = KE 34)
+    sa = struct.pack(">BBH", 34, 0, 4 + len(prop)) + prop
+    # KE payload (next = Nonce 40): group(2) + reserved(2) + 32-byte value
+    ke_val = os.urandom(32)
+    ke = struct.pack(">BBHHH", 40, 0, 8 + len(ke_val), _IKE_KE_PAYLOAD_GROUP, 0) + ke_val
+    # Nonce payload (next = none)
+    nonce = os.urandom(32)
+    ni = struct.pack(">BBH", 0, 0, 4 + len(nonce)) + nonce
+    payloads = sa + ke + ni
+    # IKE header (28 bytes): init SPI, resp SPI(0), next=SA(33), version 0x20,
+    # exch IKE_SA_INIT(34), flags Initiator(0x08), message id 0, total length.
+    total = 28 + len(payloads)
+    hdr = os.urandom(8) + b"\x00" * 8 + struct.pack(">BBBBII", 33, 0x20, 34, 0x08, 0, total)
+    return hdr + payloads
+
+
+def _ike_walk_payloads(data):
+    """Yield (payload_type, body) for each payload after the 28-byte IKE header."""
+    if len(data) < 28:
+        return
+    nxt = data[16]                            # next payload field in the header
+    p = 28
+    while nxt != 0 and p + 4 <= len(data):
+        plen = struct.unpack(">H", data[p + 2:p + 4])[0]
+        if plen < 4 or p + plen > len(data):
+            break
+        yield nxt, data[p + 4:p + plen]
+        nxt = data[p]
+        p += plen
+
+
+def _ike_classify(group):
+    name = IKE_KE_GROUPS.get(group, f"group-{group}")
+    if group in IKE_CNSA2_GROUPS:
+        return "cnsa2", name
+    if group in IKE_PQC_GROUPS:
+        return "pqc", name
+    return "classical", name
+
+
+def ike_probe(host, port=500, timeout=6):
+    """Return (status, name): cnsa2 / pqc / classical / absent / unknown.
+    Sends one IKE_SA_INIT over UDP and reads the responder's preferred KE group."""
+    try:
+        ips = resolve_public(host)                     # SSRF guard; returns public IPs
+        ip = next((a for a in ips if ":" not in a), ips[0])   # prefer IPv4 for the UDP socket
+    except (LookupError, PermissionError) as exc:
+        return "unknown", str(exc)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.settimeout(timeout)
+    try:
+        sock.sendto(_ike_sa_init(), (ip, port))
+        data, _ = sock.recvfrom(4096)
+    except socket.timeout:
+        return "absent", "no IKEv2 response on UDP 500"
+    except OSError as exc:
+        return "unknown", str(exc)
+    finally:
+        sock.close()
+    if len(data) < 28 or data[18] != 34:      # byte 18 = exchange type; expect IKE_SA_INIT
+        return "unknown", "not an IKEv2 response"
+    return _ike_parse_response(data)
+
+
+def _ike_parse_response(data):
+    for ptype, body in _ike_walk_payloads(data):
+        if ptype == 33 and len(body) >= 8:                 # SA payload → read chosen KE transform
+            group = _ike_sa_chosen_group(body)
+            if group is not None:
+                return _ike_classify(group)
+        if ptype == 41 and len(body) >= 4:                 # Notify payload
+            ntype = struct.unpack(">H", body[2:4])[0]
+            if ntype == NOTIFY_INVALID_KE and len(body) >= 6:
+                return _ike_classify(struct.unpack(">H", body[4:6])[0])
+            if ntype == NOTIFY_NO_PROPOSAL:
+                return "unknown", "no proposal chosen (none of the offered transforms accepted)"
+            if ntype == NOTIFY_COOKIE:
+                return "unknown", "IKEv2 present (cookie challenge; not followed)"
+    return "unknown", "IKEv2 responded without a readable KE selection"
+
+
+def _ike_sa_chosen_group(sa_body):
+    """Parse an SA payload's single proposal for its Transform Type 4 (KE) id."""
+    try:
+        # proposal substructure starts at 0: last(1),res(1),len(2),num(1),proto(1),spisize(1),ntr(1)
+        spi_size = sa_body[6]
+        ntr = sa_body[7]
+        p = 8 + spi_size
+        for _ in range(ntr):
+            more, _res, tlen, ttype, _r2, tid = struct.unpack(">BBHBBH", sa_body[p:p + 8])
+            if ttype == 4:
+                return tid
+            p += tlen
+    except (IndexError, struct.error):
+        return None
+    return None

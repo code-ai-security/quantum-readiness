@@ -41,9 +41,10 @@ def init_db():
 
 
 SCHEMES = {"mx": "mx", "smtp": "smtp", "smtps": "smtps", "ssh": "ssh", "sftp": "ssh",
-           "imaps": "imaps", "pop3s": "pop3s", "https": "tls", "http": "tls", "tls": "tls"}
+           "imaps": "imaps", "pop3s": "pop3s", "https": "tls", "http": "tls", "tls": "tls",
+           "ike": "ike", "ipsec": "ike"}
 DEFAULT_PORT = {"tls": 443, "ssh": 22, "smtp": 587, "smtps": 465, "imaps": 993, "pop3s": 995,
-                "mx": 0, "discover": 0}
+                "mx": 0, "discover": 0, "ike": 500}
 PORT_KIND = {22: "ssh", 25: "smtp", 587: "smtp", 465: "smtps", 993: "imaps", 995: "pop3s"}
 
 
@@ -61,7 +62,7 @@ def parse_hosts(blob):
             continue
         kind, rest, scheme = None, raw, False
         m = re.match(r"^([a-z][a-z0-9+.\-]*)://(.+)$", raw)          # scheme://rest
-        m2 = re.match(r"^(mx|smtp|smtps|ssh|sftp|imaps|pop3s):([^/:][^/]*)$", raw)  # scheme:rest
+        m2 = re.match(r"^(mx|smtp|smtps|ssh|sftp|imaps|pop3s|ike|ipsec):([^/:][^/]*)$", raw)  # scheme:rest
         if m and m.group(1) in SCHEMES:
             kind, rest, scheme = SCHEMES[m.group(1)], m.group(2), True
         elif m2 and not m2.group(2).split(":")[0].isdigit():
