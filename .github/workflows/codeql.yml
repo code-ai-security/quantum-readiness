@@ -5,9 +5,9 @@ name: "CodeQL"
 # are annotated inline on pull requests.
 on:
   push:
-    branches: [ main ]
+    branches: [ dev, uat, main ]
   pull_request:
-    branches: [ main ]
+    branches: [ dev, uat, main ]
   schedule:
     - cron: '27 3 * * 1'   # Mondays 03:27 UTC — weekly baseline
 
