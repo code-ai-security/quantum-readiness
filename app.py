@@ -238,23 +238,23 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_body(200, csv_export().encode(), "text/csv; charset=utf-8")
         return self.serve_static(path)
 
-    # The SPA ships exactly these files. Serving by allow-list (not by joining a
-    # request-controlled name onto a directory) makes path traversal impossible by
-    # construction. Add any new static asset here.
-    STATIC_FILES = {
-        "index.html": "text/html",
-        "app.js": "text/javascript",
-        "style.css": "text/css",
-    }
-
     def serve_static(self, path):
+        # The SPA ships exactly these files. Each allowed request maps to a CONSTANT
+        # file path — the request value is only ever compared, never joined into a
+        # path — so traversal is impossible and no tainted value reaches the filesystem.
+        # Add any new static asset as another branch here.
         name = "index.html" if path == "/" else path.lstrip("/")
-        if name not in self.STATIC_FILES:          # allow-list membership barrier
+        if name == "index.html":
+            target, ctype = STATIC / "index.html", "text/html"
+        elif name == "app.js":
+            target, ctype = STATIC / "app.js", "text/javascript"
+        elif name == "style.css":
+            target, ctype = STATIC / "style.css", "text/css"
+        else:
             return self.send_body(404, b"not found", "text/plain")
-        target = STATIC / name
         if not target.is_file():
             return self.send_body(404, b"not found", "text/plain")
-        return self.send_body(200, target.read_bytes(), f"{self.STATIC_FILES[name]}; charset=utf-8")
+        return self.send_body(200, target.read_bytes(), f"{ctype}; charset=utf-8")
 
 
 def main():
