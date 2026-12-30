@@ -1,0 +1,26 @@
+name: "Dependency Review"
+
+# Runs at PR review time: inspects dependency manifest/lockfile changes in the PR and
+# blocks the merge if a vulnerable or disallowed-license dependency is being introduced.
+# (quantum-readiness is pure stdlib today, so this is a guard for when dependencies are added.)
+on:
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: read
+  pull-requests: write   # lets the action post its summary as a PR comment
+
+jobs:
+  dependency-review:
+    name: Dependency Review
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Dependency Review
+        uses: actions/dependency-review-action@v4
+        with:
+          fail-on-severity: high        # fail the PR on high/critical vulnerable deps
+          comment-summary-in-pr: on-failure
