@@ -249,13 +249,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def serve_static(self, path):
         name = "index.html" if path == "/" else path.lstrip("/")
-        ctype = self.STATIC_FILES.get(name)
-        if ctype is None:
+        if name not in self.STATIC_FILES:          # allow-list membership barrier
             return self.send_body(404, b"not found", "text/plain")
         target = STATIC / name
         if not target.is_file():
             return self.send_body(404, b"not found", "text/plain")
-        return self.send_body(200, target.read_bytes(), f"{ctype}; charset=utf-8")
+        return self.send_body(200, target.read_bytes(), f"{self.STATIC_FILES[name]}; charset=utf-8")
 
 
 def main():
