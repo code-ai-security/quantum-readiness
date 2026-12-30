@@ -6,7 +6,6 @@ registrable domain. Pure stdlib: ThreadingHTTPServer + SQLite + a thread-pool wo
 """
 import argparse
 import json
-import os
 import queue
 import re
 import sqlite3
@@ -239,21 +238,24 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_body(200, csv_export().encode(), "text/csv; charset=utf-8")
         return self.serve_static(path)
 
+    # The SPA ships exactly these files. Serving by allow-list (not by joining a
+    # request-controlled name onto a directory) makes path traversal impossible by
+    # construction. Add any new static asset here.
+    STATIC_FILES = {
+        "index.html": "text/html",
+        "app.js": "text/javascript",
+        "style.css": "text/css",
+    }
+
     def serve_static(self, path):
         name = "index.html" if path == "/" else path.lstrip("/")
-        base = os.path.realpath(STATIC)
-        target = os.path.realpath(os.path.join(base, name))
-        # Containment check on the canonicalised path, with a trailing separator so a
-        # sibling directory sharing the prefix (e.g. '<static>-evil') cannot slip past.
-        # This blocks path traversal via '..' or absolute components in the request path.
-        if not (target == base or target.startswith(base + os.sep)) or not os.path.isfile(target):
+        ctype = self.STATIC_FILES.get(name)
+        if ctype is None:
             return self.send_body(404, b"not found", "text/plain")
-        ext = os.path.splitext(target)[1]
-        types = {".html": "text/html", ".js": "text/javascript", ".css": "text/css"}
-        ctype = types.get(ext, "application/octet-stream")
-        with open(target, "rb") as f:
-            body = f.read()
-        return self.send_body(200, body, f"{ctype}; charset=utf-8")
+        target = STATIC / name
+        if not target.is_file():
+            return self.send_body(404, b"not found", "text/plain")
+        return self.send_body(200, target.read_bytes(), f"{ctype}; charset=utf-8")
 
 
 def main():
