@@ -25,6 +25,7 @@ stream into the dashboard as workers finish.
 | **Certificate** | Hygiene (valid chain, expiry, issuer) and signature algorithm. Public CAs do not yet issue PQC signatures, so a classical signature is expected and not penalised. | 15 |
 | **SSH / SFTP** | Offered key-exchange algorithms — post-quantum (`mlkem*`, `*kyber*`, `sntrup761*`) vs classical. SFTP rides on SSH, so this grades it too. Default port 22; use `sftp://host:2222` for others. | 20 |
 | **SMTP / MX** | Mail-transport readiness: STARTTLS, then the TLS 1.3 key exchange the server prefers. `mx:example.com` resolves the domain's mail exchangers (port 25); `smtp://host:587` probes a submission endpoint directly. | 100 (own grade) |
+| **IKEv2 / IPsec** | VPN readiness: one `IKE_SA_INIT` over UDP 500 offering many key-exchange groups; the responder's preferred group is read from its SA or an `INVALID_KE_PAYLOAD` notify. ML-KEM groups (`ml-kem-512/768/1024`, per draft-ietf-ipsecme-ikev2-mlkem / RFC 9370) vs classical MODP/ECP/Curve. ML-KEM-1024 = CNSA 2.0. Opt-in via `ike://host` (not part of the TCP port scan). | 100 (own grade) |
 
 ## Input formats
 
@@ -37,6 +38,7 @@ Each pasted line is one endpoint. The scheme (or port) picks the protocol:
 | `sftp://files.example.com:2222` or `host:22` | SSH / SFTP |
 | `smtp://mail.example.com:587` or `host:587` | SMTP STARTTLS |
 | `mx:example.com` | the domain's MX hosts, each over SMTP |
+| `ike://vpn.example.com` or `ipsec://host` | IKEv2 / IPsec key exchange on UDP 500 |
 
 SSH/SFTP and SMTP endpoints are graded on their own key exchange alone. Mail (port 25) and some
 providers' SMTP are commonly blocked by outbound-port filtering on the network running the app —
@@ -47,7 +49,7 @@ weighted most heavily** because it is the direct "harvest now, decrypt later" ex
 
 ## Layout
 
-- `probe.py` — the raw crypto probes (TLS key exchange, legacy TLS, certificate + DER signature-alg, SSH KEXINIT).
+- `probe.py` — the raw crypto probes (TLS key exchange, legacy TLS, certificate + DER signature-alg, SSH KEXINIT, IKEv2 `IKE_SA_INIT`).
 - `assess.py` — per-host findings, scoring/grading, per-domain rollup.
 - `app.py` — `ThreadingHTTPServer` + SQLite (`qr.db`) + a thread-pool worker; JSON API and static serving.
 - `static/` — single-page dashboard (`index.html`, `app.js`, `style.css`).
