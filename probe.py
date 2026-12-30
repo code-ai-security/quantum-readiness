@@ -250,6 +250,8 @@ def tls_legacy_accepts(host, port=443, timeout=8):
     """Return the list of deprecated protocols the server still completes a handshake with."""
     accepted = []
     for name, ver in (("TLS 1.0", ssl.TLSVersion.TLSv1), ("TLS 1.1", ssl.TLSVersion.TLSv1_1)):
+        # Intentionally offering a deprecated protocol: this probe's purpose is to detect
+        # servers that still complete a TLS 1.0/1.1 handshake. Read-only, no data is sent.
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
@@ -315,6 +317,7 @@ def tls_certificate(host, port=443, timeout=8):
     """Return dict: {ok, issuer, not_after, sig_alg, error}. sig_alg is the cert's signature algorithm."""
     out = {"ok": False, "issuer": None, "not_after": None, "sig_alg": None, "error": None}
     ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2   # pin modern TLS for the cert fetch
     try:
         with _connect(host, port, timeout) as raw:
             with ctx.wrap_socket(raw, server_hostname=host) as tls:
